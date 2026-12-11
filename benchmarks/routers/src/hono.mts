@@ -1,5 +1,5 @@
-import { compile } from './AoTCompiler.ts'
-import { AoTRouter } from './AoTRouter.ts'
+import { compile } from './AoTCompiler.mts'
+import { AoTRouter } from './AoTRouter.mts'
 import { PatternRouter } from '../../../src/router/pattern-router/index.ts'
 import { RegExpRouter } from '../../../src/router/reg-exp-router/index.ts'
 import { TrieRouter } from '../../../src/router/trie-router/index.ts'
