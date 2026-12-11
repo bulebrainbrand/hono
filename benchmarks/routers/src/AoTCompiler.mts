@@ -36,6 +36,7 @@ const createChain = () => {
   return {
     root,
     push: (...statements: t.Statement[]) => void cursor.push(...statements),
+    mark: () => ({ body: cursor, index: cursor.length }),
     when: (cond: t.Expression, ...body: t.Statement[]) => {
       const block = t.blockStatement(body);
       cursor.push(t.ifStatement(cond, block));
@@ -64,7 +65,11 @@ const segmentHash = (segment: string) => {
 // (V8 14.6 実測: 4 本以下は文字列 switch、8 本以上はハッシュの方が速い)
 const HASH_SWITCH_THRESHOLD = 6;
 
-type RouteNode = { methods: Map<string, t.Statement[]>; children: Map<string, RouteNode> };
+type RouteCode = {
+  statements: t.Statement[];
+  sharedLabel?: { prefixLength: number; value: string; tail: t.Statement[] };
+};
+type RouteNode = { methods: Map<string, RouteCode[]>; children: Map<string, RouteNode> };
 const createRouteNode = (): RouteNode => ({ methods: new Map(), children: new Map() });
 type MethodEntry = {
   literals: t.SwitchCase[];
@@ -131,6 +136,7 @@ export const compile = (routes: [string, string, unknown][]) => {
     const prefix = getStaticPrefix(path);
     const prefixLength = prefix.reduce((n, s) => n + s.length + 1, 0);
     const chain = createChain();
+    let sharedLabelBoundary: { body: t.Statement[]; index: number } | undefined;
     const consume = (literal: string) =>
       chain.when(
         call("path", "startsWith", str(literal), id("pos")),
@@ -172,6 +178,7 @@ export const compile = (routes: [string, string, unknown][]) => {
         }
         chain.when(isSlash());
         let name = part.slice(2);
+        const canShareLabel = j === prefix.length && !hasStar && !name.endsWith("}");
         const value = `value${j}`;
         if (name.endsWith("}")) {
           const open = name.indexOf("{");
@@ -244,6 +251,9 @@ export const compile = (routes: [string, string, unknown][]) => {
             );
           }
         }
+        if (canShareLabel) {
+          sharedLabelBoundary = chain.mark();
+        }
         params.set(name, [...(params.get(name) ?? []), value]);
       }
       chain.when(hasStar ? isBoundary() : isEnd());
@@ -269,10 +279,20 @@ export const compile = (routes: [string, string, unknown][]) => {
       if (!child) {node.children.set(segment, (child = createRouteNode()));}
       node = child;
     }
+    let sharedLabel: RouteCode["sharedLabel"];
+    if (sharedLabelBoundary) {
+      const tail = sharedLabelBoundary.body
+        .slice(sharedLabelBoundary.index)
+        .map((statement) => t.cloneNode(statement, true));
+      sharedLabel = { prefixLength, value: `value${prefix.length}`, tail };
+    }
     node.methods.set(
       method,
       (node.methods.get(method) ?? []).concat([
-        t.blockStatement([declare("let", "pos", num(prefixLength)), ...chain.root]),
+        {
+          statements: [t.blockStatement([declare("let", "pos", num(prefixLength)), ...chain.root])],
+          sharedLabel,
+        },
       ]),
     );
     entry.hasTrie = true;
@@ -331,6 +351,62 @@ export const compile = (routes: [string, string, unknown][]) => {
     return body;
   };
 
+  const emitRouteCodes = (routeCodes: RouteCode[]) => {
+    const statements: t.Statement[] = [];
+    for (let i = 0; i < routeCodes.length; ) {
+      const current = routeCodes[i];
+      const shared = current.sharedLabel;
+      if (!shared) {
+        statements.push(...current.statements);
+        i++;
+        continue;
+      }
+
+      let end = i + 1;
+      const sharedTails = [shared.tail];
+      while (end < routeCodes.length) {
+        const next = routeCodes[end].sharedLabel;
+        if (
+          !next ||
+          next.prefixLength !== shared.prefixLength ||
+          next.value !== shared.value
+        ) {
+          break;
+        }
+        sharedTails.push(next.tail);
+        end++;
+      }
+      if (end === i + 1) {
+        statements.push(...current.statements);
+        i++;
+        continue;
+      }
+
+      statements.push(
+        t.blockStatement([
+          declare("let", "pos", num(shared.prefixLength)),
+          t.ifStatement(
+            isSlash(),
+            t.blockStatement([
+              declare("let", "end", call("path", "indexOf", str("/"), plus1(id("pos")))),
+              t.ifStatement(eq(id("end"), minus1()), assign(id("end"), pathLength())),
+              t.ifStatement(
+                notEq(id("end"), plus1(id("pos"))),
+                t.blockStatement([
+                  declare("const", shared.value, call("path", "slice", plus1(id("pos")), id("end"))),
+                  assign(id("pos"), id("end")),
+                  ...sharedTails.map((tail) => t.blockStatement(tail)),
+                ]),
+              ),
+            ]),
+          ),
+        ]),
+      );
+      i = end;
+    }
+    return statements;
+  };
+
   // 深さごとに、静的なセグメントで case を選び、動的な経路は該当する case にだけ積む。
   // only を渡すと、そのメソッドの経路だけを出力する(メソッドごとにトライを出すため)
   const emitRouter = (
@@ -344,11 +420,12 @@ export const compile = (routes: [string, string, unknown][]) => {
     for (const [segment, child] of children) {
       const body: t.Statement[] = [];
       // methods は経路の追加順なので、この順に積むと登録順になる
-      for (const [method, statements] of child.methods) {
+      let subtreeRoutes = 0;
+      for (const [method, routeCodes] of child.methods) {
         if (method !== only) {continue;}
-        body.push(...statements);
+        body.push(...emitRouteCodes(routeCodes));
+        subtreeRoutes += routeCodes.length;
       }
-      let subtreeRoutes = body.length;
       if (child.children.size > 0) {
         const deeper = emitRouter(depth + 1, [...child.children], only);
         // 子孫にこのメソッドの経路が無ければ、降りる意味が無い
@@ -394,15 +471,13 @@ export const compile = (routes: [string, string, unknown][]) => {
     const atRoot: t.Statement[] = [];
     for (const entry of methods.values()) {
       // 深さ 0 の経路は、どの先頭セグメントにも属さない
-      for (const block of entry.root.methods.get(only) ?? []) {
-        atRoot.push(block);
-      }
+      atRoot.push(...emitRouteCodes(entry.root.methods.get(only) ?? []));
       for (const [segment, child] of entry.root.children) {
         let root = roots.get(segment);
         if (!root) {roots.set(segment, (root = createRouteNode()));}
-        for (const [method, statements] of child.methods) {
+        for (const [method, routeCodes] of child.methods) {
           if (method !== only) {continue;}
-          root.methods.set(method, (root.methods.get(method) ?? []).concat(statements));
+          root.methods.set(method, (root.methods.get(method) ?? []).concat(routeCodes));
         }
         for (const [name, node] of child.children) {
           if (!root.children.has(name)) {root.children.set(name, node);}
@@ -412,10 +487,12 @@ export const compile = (routes: [string, string, unknown][]) => {
     const rootBodies: { segment: string; body: t.Statement[] }[] = [];
     for (const [segment, root] of roots) {
       const body: t.Statement[] = [];
-      for (const statements of root.methods.values()) {
-        body.push(...statements);
+      const routeCodes: RouteCode[] = [];
+      for (const codes of root.methods.values()) {
+        routeCodes.push(...codes);
       }
-      let routes = body.length;
+      body.push(...emitRouteCodes(routeCodes));
+      let routes = routeCodes.length;
       if (root.children.size > 0) {
         const deeper = emitRouter(1, [...root.children], only);
         // 子孫にこのメソッドの経路が無ければ、降りる意味が無い
