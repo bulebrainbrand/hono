@@ -221,15 +221,28 @@ export const compile = (routes: [string, string, unknown][]) => {
             assign(id("pos"), plus1(member(regexp, "lastIndex")), "+="),
           );
         } else {
-          chain.push(
-            declare("let", "end", call("path", "indexOf", str("/"), plus1(id("pos")))),
-            t.ifStatement(eq(id("end"), minus1()), assign(id("end"), pathLength())),
-          );
-          chain.when(
-            notEq(id("end"), plus1(id("pos"))),
-            declare("const", value, call("path", "slice", plus1(id("pos")), id("end"))),
-            assign(id("pos"), id("end")),
-          );
+          if (j === parts.length - 1 && !hasStar) {
+            chain.push(declare("const", "end", pathLength()));
+            chain.when(
+              t.logicalExpression(
+                "&&",
+                notEq(id("end"), plus1(id("pos"))),
+                t.unaryExpression("!", call("path", "includes", str("/"), plus1(id("pos")))),
+              ),
+              declare("const", value, call("path", "slice", plus1(id("pos")), id("end"))),
+              assign(id("pos"), id("end")),
+            );
+          } else {
+            chain.push(
+              declare("let", "end", call("path", "indexOf", str("/"), plus1(id("pos")))),
+              t.ifStatement(eq(id("end"), minus1()), assign(id("end"), pathLength())),
+            );
+            chain.when(
+              notEq(id("end"), plus1(id("pos"))),
+              declare("const", value, call("path", "slice", plus1(id("pos")), id("end"))),
+              assign(id("pos"), id("end")),
+            );
+          }
         }
         params.set(name, [...(params.get(name) ?? []), value]);
       }
