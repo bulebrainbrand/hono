@@ -444,7 +444,6 @@ export const compile = (routes: [string, string, unknown][]) => {
 
   const body: t.Statement[] = [declare("const", "result", t.arrayExpression([]))];
   const methodCases: t.SwitchCase[] = [];
-  const hasTrie = [...methods.values()].some((entry) => entry.hasTrie);
   for (const [method, entry] of methods) {
     // 1. 静的な経路: パス全体を比べる。当たればそのメソッドの照合は打ち切る
     // 2. 動的な経路: 深さベースのトライ。このメソッドの経路だけを積む
