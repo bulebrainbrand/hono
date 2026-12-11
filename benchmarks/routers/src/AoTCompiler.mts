@@ -454,16 +454,15 @@ export const compile = (routes: [string, string, unknown][]) => {
     // このメソッド自身がトライを持つ場合だけ出す(無ければ空文や空分岐が残る)
     const dynamic: t.Statement[] = entry.hasTrie ? emitRouterRoot(method) : [];
     if (entry.literals.length > 0) {
+      // 静的な経路に当たらなかったときだけ動的な経路を調べる。
+      // default は「どの case にも当たらなかったとき」なので、その中に直接置けば
+      // matched フラグを持ち回る必要が無い
       statements.push(
-        declare("let", "matched", t.booleanLiteral(true)),
         t.switchStatement(id("path"), [
           ...entry.literals,
-          t.switchCase(null, [assign(id("matched"), t.booleanLiteral(false))]),
+          ...(dynamic.length > 0 ? [t.switchCase(null, dynamic)] : []),
         ]),
       );
-      if (dynamic.length > 0) {
-        statements.push(t.ifStatement(t.unaryExpression("!", id("matched")), t.blockStatement(dynamic)));
-      }
     } else {
       statements.push(...dynamic);
     }
