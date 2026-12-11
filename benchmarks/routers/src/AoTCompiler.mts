@@ -1,525 +1,313 @@
-import { generate } from '@babel/generator'
-import * as t from '@babel/types'
-import { METHOD_NAME_ALL } from 'hono/router'
-export const compile = (routes: [string, string, unknown][]) => {
-  const funcBody: t.Statement[] = []
-  const resultPush = (...arg: (t.Expression | t.SpreadElement | t.ArgumentPlaceholder)[]) =>
-    callMethod('result', 'push', ...arg)
-  const handlersRef = (
-    path: string,
-    method: string,
-    params: t.Expression = t.identifier('emptyParams')
-  ) =>
-    t.spreadElement(
-      t.callExpression(
-        t.memberExpression(
-          t.memberExpression(
-            t.memberExpression(
-              t.identifier('handlers'),
-              t.isValidIdentifier(path) ? t.identifier(path) : t.stringLiteral(path),
-              !t.isValidIdentifier(path)
-            ),
-            t.isValidIdentifier(method) ? t.identifier(method) : t.stringLiteral(method),
-            !t.isValidIdentifier(method)
-          ),
-          t.identifier('map'),
-          false
-        ),
-        [
-          t.arrowFunctionExpression(
-            [t.identifier('handler')],
-            t.arrayExpression([
-              t.memberExpression(t.identifier('handler'), t.numericLiteral(0), true),
-              t.memberExpression(t.identifier('handler'), t.numericLiteral(1), true),
-              params,
-            ])
-          ),
-        ]
-      )
-    )
-  const callMethod = (
-    vari: string,
-    method: string,
-    ...arg: (t.Expression | t.SpreadElement | t.ArgumentPlaceholder)[]
-  ) => t.callExpression(t.memberExpression(t.identifier(vari), t.identifier(method), false), arg)
-  funcBody.push(
-    t.variableDeclaration('const', [
-      t.variableDeclarator(t.identifier('result'), t.arrayExpression([])),
-    ]),
-    t.variableDeclaration('const', [
-      t.variableDeclarator(
-        t.identifier('emptyParams'),
-        callMethod('Object', 'create', t.nullLiteral())
+import * as t from "@babel/types";
+import { generate } from "@babel/generator";
+import { METHOD_NAME_ALL } from "hono/router";
+
+const splitPathRe = /\/(:\w+(?:{(?:(?:{[\d,]+})|[^}])+})?)|\/[^\/\?]+|\/$|(\?)/g;
+const splitByStarRe = /\*(?=\/|$)/;
+
+const id = t.identifier;
+const num = t.numericLiteral;
+const str = t.stringLiteral;
+const member = (obj: string, prop: string) => t.memberExpression(id(obj), id(prop));
+const call = (obj: string, method: string, ...args: t.Expression[]) =>
+  t.callExpression(member(obj, method), args);
+const eq = (a: t.Expression, b: t.Expression) => t.binaryExpression("===", a, b);
+const notEq = (a: t.Expression, b: t.Expression) => t.binaryExpression("!==", a, b);
+const plus1 = (e: t.Expression) => t.binaryExpression("+", e, num(1));
+const minus1 = () => t.unaryExpression("-", num(1));
+const declare = (kind: "const" | "let", name: string, init: t.Expression) =>
+  t.variableDeclaration(kind, [t.variableDeclarator(id(name), init)]);
+const assign = (left: t.LVal & t.Expression, right: t.Expression, op: "=" | "+=" = "=") =>
+  t.expressionStatement(t.assignmentExpression(op, left, right));
+const createObject = () => call("Object", "create", t.nullLiteral());
+
+const pathLength = () => member("path", "length");
+const isEnd = () => eq(id("pos"), pathLength());
+const isSlash = () => eq(call("path", "charCodeAt", id("pos")), num(47));
+const isBoundary = () => t.logicalExpression("||", isEnd(), isSlash());
+
+// ネストした if を組み立てる
+const createChain = () => {
+  const root: t.Statement[] = [];
+  let cursor = root;
+  return {
+    root,
+    push: (...statements: t.Statement[]) => void cursor.push(...statements),
+    when: (cond: t.Expression, ...body: t.Statement[]) => {
+      const block = t.blockStatement(body);
+      cursor.push(t.ifStatement(cond, block));
+      cursor = block.body;
+    },
+  };
+};
+
+type RouteNode = { statements: t.Statement[]; children: Map<string, RouteNode> };
+const createRouteNode = (): RouteNode => ({ statements: [], children: new Map() });
+
+const getStaticPrefix = (path: string) => {
+  const segments = path.split("/").slice(1);
+  const i = segments.findIndex((s) => s.startsWith(":") || s.includes("*"));
+  return i === -1 ? segments : segments.slice(0, i);
+};
+
+const emitRouteSwitch = (node: RouteNode, depth: number, start: t.Expression): t.Statement[] => {
+  const end = `end${depth}`;
+  const segment = `segment${depth}`;
+  return [
+    declare("const", end, call("path", "indexOf", str("/"), start)),
+    declare(
+      "const",
+      segment,
+      call(
+        "path",
+        "slice",
+        start,
+        t.conditionalExpression(eq(id(end), minus1()), pathLength(), id(end)),
       ),
-    ])
-  )
+    ),
+    t.switchStatement(
+      id(segment),
+      [...node.children].map(([name, child]) =>
+        t.switchCase(str(name), [
+          t.blockStatement([
+            ...child.statements,
+            ...(child.children.size > 0
+              ? [
+                  t.ifStatement(
+                    notEq(id(end), minus1()),
+                    t.blockStatement(emitRouteSwitch(child, depth + 1, plus1(id(end)))),
+                  ),
+                ]
+              : []),
+            t.breakStatement(),
+          ]),
+        ]),
+      ),
+    ),
+  ];
+};
 
-  const splitPathRe = /\/(:\w+(?:{(?:(?:{[\d,]+})|[^}])+})?)|\/[^\/\?]+|\/$|(\?)/g
-  const splitByStarRe = /\*(?=\/|$)/
-  const methodStatements: Map<string, t.Statement[]> = new Map()
-  /* const route = Object.entries(router.routes)
-    .map(([key, value]) => Object.entries(value).map(([key2, value2]) => [key2, key, value2]))
-    .flat(1) as [string, string, unknown][];
-  console.log(route);*/
-  for (const [routeMethod, routePath, _handler] of routes) {
-    if (!methodStatements.has(routeMethod)) {
-      methodStatements.set(routeMethod, [])
+export const compile = (routes: [string, string, unknown][]) => {
+  const regexps: t.Statement[] = [];
+  const methods = new Map<string, { literals: t.SwitchCase[]; root: RouteNode }>();
+
+  const append = (path: string, method: string, params = "emptyParams") =>
+    t.expressionStatement(
+      t.callExpression(id("appendHandlers"), [
+        id("result"),
+        t.memberExpression(
+          t.memberExpression(id("handlers"), str(path), true),
+          str(method),
+          true,
+        ),
+        id(params),
+      ]),
+    );
+
+  for (const [method, path] of routes) {
+    let entry = methods.get(method);
+    if (!entry) {methods.set(method, (entry = { literals: [], root: createRouteNode() }));}
+
+    if (path === "*" || path === "/*") {
+      entry.root.statements.push(append(path, method));
+      continue;
     }
-    if (routePath === '*' || routePath === '/*') {
-      methodStatements
-        .get(routeMethod)!
-        .push(t.expressionStatement(resultPush(handlersRef(routePath, routeMethod))))
-      continue
-    }
-    const hasStar = routePath.includes('*')
-    const hasLabel = routePath.includes(':')
+    const hasStar = path.includes("*");
+    const hasLabel = path.includes(":");
     if (!hasStar && !hasLabel) {
-      methodStatements
-        .get(routeMethod)!
-        .push(
-          t.ifStatement(
-            t.binaryExpression('===', t.identifier('path'), t.stringLiteral(routePath)),
-            t.expressionStatement(resultPush(handlersRef(routePath, routeMethod)))
-          )
-        )
-    } else if (hasStar && !hasLabel) {
-      const endsWithStar = routePath.charCodeAt(routePath.length - 1) === 42
-      const endsWithSlashStar = routePath.endsWith('/*')
-      // Split before removing the tail wildcard so a preceding literal `*` stays literal.
-      const parts = routePath.split(splitByStarRe)
+      entry.literals.push(t.switchCase(str(path), [append(path, method), t.breakStatement()]));
+      continue;
+    }
+
+    // 静的な接頭辞はトライ側で照合済みなので、その後ろから調べる
+    const prefix = getStaticPrefix(path);
+    const prefixLength = prefix.reduce((n, s) => n + s.length + 1, 0);
+    const chain = createChain();
+    const consume = (literal: string) =>
+      chain.when(
+        call("path", "startsWith", str(literal), id("pos")),
+        assign(id("pos"), num(literal.length), "+="),
+      );
+
+    if (!hasLabel) {
+      const endsWithStar = path.endsWith("*");
+      const endsWithSlashStar = path.endsWith("/*");
+      const parts = path.split(splitByStarRe);
       if (endsWithStar) {
-        parts.pop()
-        if (endsWithSlashStar) {
-          parts[parts.length - 1] = parts[parts.length - 1].slice(0, -1)
-        }
+        parts.pop();
+        if (endsWithSlashStar) {parts[parts.length - 1] = parts[parts.length - 1].slice(0, -1);}
       }
-
-      const lastIndex = parts.length - 1
-      let expects: t.Statement[] = []
-      let cursor = expects
-      const updateExpects = (cond: t.Expression, body: t.Statement[] = []) => {
-        const block = t.blockStatement(body)
-        cursor.push(t.ifStatement(cond, block))
-        cursor = block.body
-      }
-      const pushStatementToExpects = (...statement: t.Statement[]) => {
-        cursor.push(...statement)
-      }
-      for (let j = 0, len = parts.length; j < len; j++) {
-        const part = parts[j]
-        updateExpects(
-          callMethod('path', 'startsWith', t.stringLiteral(part), t.identifier('pos')),
-          [
-            t.expressionStatement(
-              t.assignmentExpression('+=', t.identifier('pos'), t.numericLiteral(part.length))
-            ),
-          ]
-        )
-        if (j === lastIndex) {
-          if (endsWithSlashStar) {
-            updateExpects(
-              t.logicalExpression(
-                '||',
-                t.binaryExpression(
-                  '===',
-                  t.memberExpression(t.identifier('path'), t.identifier('length'), false),
-                  t.identifier('pos')
-                ),
-                t.binaryExpression(
-                  '===',
-                  callMethod('path', 'charCodeAt', t.identifier('pos')),
-                  t.numericLiteral(47)
-                )
-              )
-            )
-          } else if (!endsWithStar) {
-            updateExpects(
-              t.binaryExpression(
-                '===',
-                t.memberExpression(t.identifier('path'), t.identifier('length'), false),
-                t.identifier('pos')
-              )
-            )
-          }
+      for (let j = 0; j < parts.length; j++) {
+        const literal = j === 0 ? parts[j].slice(prefixLength) : parts[j];
+        if (literal) {consume(literal);}
+        if (j === parts.length - 1) {
+          if (endsWithSlashStar) {chain.when(isBoundary());}
+          else if (!endsWithStar) {chain.when(isEnd());}
         } else {
-          const standalone = part.charCodeAt(part.length - 1) === 47
-          if (standalone) {
-            updateExpects(
-              t.unaryExpression(
-                '!',
-                t.logicalExpression(
-                  '||',
-                  t.binaryExpression(
-                    '===',
-                    t.memberExpression(t.identifier('path'), t.identifier('length'), false),
-                    t.identifier('pos')
-                  ),
-                  t.binaryExpression(
-                    '===',
-                    callMethod('path', 'charCodeAt', t.identifier('pos')),
-                    t.numericLiteral(47)
-                  )
-                )
-              )
-            )
-          }
-          pushStatementToExpects(
-            t.variableDeclaration('const', [
-              t.variableDeclarator(
-                t.identifier('index'),
-                callMethod('path', 'indexOf', t.stringLiteral('/'), t.identifier('pos'))
-              ),
-            ]),
-            t.expressionStatement(
-              t.assignmentExpression(
-                '=',
-                t.identifier('pos'),
-                t.conditionalExpression(
-                  t.binaryExpression(
-                    '===',
-                    t.identifier('index'),
-                    t.unaryExpression('-', t.numericLiteral(1))
-                  ),
-                  t.memberExpression(t.identifier('path'), t.identifier('length'), false),
-                  t.identifier('index')
-                )
-              )
-            )
-          )
+          if (parts[j].endsWith("/")) {chain.when(t.unaryExpression("!", isBoundary()));}
+          chain.push(
+            declare("const", "index", call("path", "indexOf", str("/"), id("pos"))),
+            assign(
+              id("pos"),
+              t.conditionalExpression(eq(id("index"), minus1()), pathLength(), id("index")),
+            ),
+          );
         }
       }
-      // push handler insert in last IfStatement
-      pushStatementToExpects(t.expressionStatement(resultPush(handlersRef(routePath, routeMethod))))
-
-      methodStatements
-        .get(routeMethod)!
-        .push(
-          t.blockStatement([
-            t.variableDeclaration('let', [
-              t.variableDeclarator(t.identifier('pos'), t.numericLiteral(0)),
-            ]),
-            ...expects,
-          ])
-        )
+      chain.push(append(path, method));
     } else {
-      const parts = (hasStar ? routePath.slice(0, -2) : routePath).match(splitPathRe) as string[]
-
-      const lastIndex = parts.length - 1
-      let expects: t.Statement[] = []
-      let cursor = expects
-      const updateExpects = (cond: t.Expression, body: t.Statement[] = []) => {
-        const block = t.blockStatement(body)
-        cursor.push(t.ifStatement(cond, block))
-        cursor = block.body
-      }
-      const pushStatementToExpects = (...statement: t.Statement[]) => {
-        cursor.push(...statement)
-      }
-      for (let j = 0, len = parts.length; j < len; j++) {
-        const part = parts[j]
-        if (part.charCodeAt(1) === 58) {
-          updateExpects(
-            t.binaryExpression(
-              '===',
-              callMethod('path', 'charCodeAt', t.identifier('pos')),
-              t.numericLiteral(47)
-            )
-          )
-          let name = part.slice(2)
-          pushStatementToExpects(
-            t.variableDeclaration('let', [t.variableDeclarator(t.identifier('value'))])
-          )
-          if (name.charCodeAt(name.length - 1) === 125) {
-            // :label{pattern}
-            const openBracePos = name.indexOf('{')
-            const next = parts[j + 1]
-            const lookahead =
-              next && next !== '?' && next[1] !== ':' && next[1] !== '*'
-                ? `(?=${next})`
-                : hasStar
-                  ? '(?=/|$)'
-                  : next
-                    ? '(?=/)'
-                    : '$'
-            const pattern = `(?:${name.slice(openBracePos + 1, -1)})${lookahead}`
-            name = name.slice(0, openBracePos)
-            pushStatementToExpects(
-              t.variableDeclaration('const', [
-                t.variableDeclarator(
-                  t.identifier('regexp'),
-                  t.regExpLiteral(pattern.replace(/\//g, '\\/'), 'd')
-                ),
-              ]),
-              t.variableDeclaration('const', [
-                t.variableDeclarator(
-                  t.identifier('restPath'),
-                  callMethod(
-                    'path',
-                    'slice',
-                    t.binaryExpression('+', t.identifier('pos'), t.numericLiteral(1))
-                  )
-                ),
-              ]),
-              t.variableDeclaration('let', [
-                t.variableDeclarator(
-                  t.identifier('match'),
-                  callMethod('regexp', 'exec', t.identifier('restPath'))
-                ),
-              ]),
-              ...(hasStar
-                ? [
-                    t.ifStatement(
-                      t.binaryExpression(
-                        '!==',
-                        t.optionalMemberExpression(
-                          t.identifier('match'),
-                          t.identifier('index'),
-                          false,
-                          true
-                        ),
-                        t.numericLiteral(0)
-                      ),
-                      t.blockStatement([
-                        t.variableDeclaration('const', [
-                          t.variableDeclarator(
-                            t.identifier('slashPos'),
-                            callMethod('restPath', 'indexOf', t.stringLiteral('/'))
-                          ),
-                        ]),
-                        t.ifStatement(
-                          t.binaryExpression(
-                            '!==',
-                            t.identifier('slashPos'),
-                            t.unaryExpression('-', t.numericLiteral(1))
-                          ),
-                          t.expressionStatement(
-                            t.assignmentExpression(
-                              '=',
-                              t.identifier('match'),
-                              callMethod(
-                                'regexp',
-                                'exec',
-                                callMethod(
-                                  'restPath',
-                                  'slice',
-                                  t.numericLiteral(0),
-                                  t.identifier('slashPos')
-                                )
-                              )
-                            )
-                          )
-                        ),
-                      ])
-                    ),
-                  ]
-                : [])
-            )
-            updateExpects(
-              t.logicalExpression(
-                '&&',
-                t.unaryExpression('!', t.unaryExpression('!', t.identifier('match'))),
-                t.binaryExpression(
-                  '===',
-                  t.memberExpression(
-                    t.memberExpression(
-                      t.memberExpression(t.identifier('match'), t.identifier('indices'), false),
-                      t.numericLiteral(0),
-                      true
-                    ),
-                    t.numericLiteral(0),
-                    true
-                  ),
-                  t.numericLiteral(0)
-                )
-              ),
-              [
-                t.expressionStatement(
-                  t.assignmentExpression(
-                    '=',
-                    t.identifier('value'),
-                    callMethod(
-                      'restPath',
-                      'slice',
-                      t.spreadElement(
-                        t.memberExpression(
-                          t.memberExpression(t.identifier('match'), t.identifier('indices'), false),
-                          t.numericLiteral(0),
-                          true
-                        )
-                      )
-                    )
-                  )
-                ),
-                t.expressionStatement(
-                  t.assignmentExpression(
-                    '+=',
-                    t.identifier('pos'),
-                    t.binaryExpression(
-                      '+',
-                      t.memberExpression(
-                        t.memberExpression(
-                          t.memberExpression(t.identifier('match'), t.identifier('indices'), false),
-                          t.numericLiteral(0),
-                          true
-                        ),
-                        t.numericLiteral(1),
-                        true
-                      ),
-                      t.numericLiteral(1)
-                    )
-                  )
-                ),
-              ]
-            )
-          } else {
-            pushStatementToExpects(
-              t.variableDeclaration('let', [
-                t.variableDeclarator(
-                  t.identifier('endValuePos'),
-                  callMethod(
-                    'path',
-                    'indexOf',
-                    t.stringLiteral('/'),
-                    t.binaryExpression('+', t.identifier('pos'), t.numericLiteral(1))
-                  )
-                ),
-              ]),
+      const parts = (hasStar ? path.slice(0, -2) : path).match(splitPathRe)!;
+      const params = new Map<string, string[]>();
+      for (let j = prefix.length; j < parts.length; j++) {
+        const part = parts[j];
+        if (part.charCodeAt(1) !== 58) {
+          consume(part);
+          continue;
+        }
+        chain.when(isSlash());
+        let name = part.slice(2);
+        const value = `value${j}`;
+        if (name.endsWith("}")) {
+          const open = name.indexOf("{");
+          const next = parts[j + 1];
+          const lookahead =
+            next && next[1] !== ":" && next[1] !== "*"
+              ? `(?=${next.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`
+              : hasStar
+                ? "(?=/|$)"
+                : next
+                  ? "(?=/)"
+                  : "$";
+          const regexp = `regexp${regexps.length}`;
+          const source = new RegExp(`(?:${name.slice(open + 1, -1)})${lookahead}`).source;
+          // d フラグの代わりに y + lastIndex を使い、match 配列を作らない
+          regexps.push(declare("const", regexp, t.regExpLiteral(source, "y")));
+          name = name.slice(0, open);
+          const reset = () => assign(member(regexp, "lastIndex"), num(0));
+          chain.push(
+            declare("const", "rest", call("path", "slice", plus1(id("pos")))),
+            reset(),
+            declare("let", "matched", call(regexp, "test", id("rest"))),
+          );
+          if (hasStar) {
+            chain.push(
               t.ifStatement(
-                t.binaryExpression(
-                  '===',
-                  t.identifier('endValuePos'),
-                  t.unaryExpression('-', t.numericLiteral(1))
-                ),
-                t.expressionStatement(
-                  t.assignmentExpression(
-                    '=',
-                    t.identifier('endValuePos'),
-                    t.memberExpression(t.identifier('path'), t.identifier('length'), false)
-                  )
-                )
-              )
-            )
-            updateExpects(
-              t.binaryExpression(
-                '!==',
-                t.identifier('endValuePos'),
-                t.binaryExpression('+', t.identifier('pos'), t.numericLiteral(1))
+                t.unaryExpression("!", id("matched")),
+                t.blockStatement([
+                  declare("const", "slashPos", call("rest", "indexOf", str("/"))),
+                  t.ifStatement(
+                    notEq(id("slashPos"), minus1()),
+                    t.blockStatement([
+                      reset(),
+                      assign(
+                        id("matched"),
+                        call(regexp, "test", call("rest", "slice", num(0), id("slashPos"))),
+                      ),
+                    ]),
+                  ),
+                ]),
               ),
-              [
-                t.expressionStatement(
-                  t.assignmentExpression(
-                    '=',
-                    t.identifier('value'),
-                    callMethod(
-                      'path',
-                      'slice',
-                      t.binaryExpression('+', t.identifier('pos'), t.numericLiteral(1)),
-                      t.identifier('endValuePos')
-                    )
-                  )
-                ),
-                t.expressionStatement(
-                  t.assignmentExpression('=', t.identifier('pos'), t.identifier('endValuePos'))
-                ),
-              ]
-            )
+            );
           }
-          pushStatementToExpects(
-            t.expressionStatement(
-              t.assignmentExpression(
-                '||=',
-                t.memberExpression(t.identifier('params'), t.stringLiteral(name), true),
-                t.identifier('value')
-              )
-            )
-          )
+          chain.when(
+            id("matched"),
+            declare("const", value, call("rest", "slice", num(0), member(regexp, "lastIndex"))),
+            assign(id("pos"), plus1(member(regexp, "lastIndex")), "+="),
+          );
         } else {
-          updateExpects(
-            t.binaryExpression(
-              '===',
-              callMethod('path', 'indexOf', t.stringLiteral(part), t.identifier('pos')),
-              t.identifier('pos')
-            ),
-            [
-              t.expressionStatement(
-                t.assignmentExpression('+=', t.identifier('pos'), t.numericLiteral(part.length))
-              ),
-            ]
-          )
+          chain.push(
+            declare("let", "end", call("path", "indexOf", str("/"), plus1(id("pos")))),
+            t.ifStatement(eq(id("end"), minus1()), assign(id("end"), pathLength())),
+          );
+          chain.when(
+            notEq(id("end"), plus1(id("pos"))),
+            declare("const", value, call("path", "slice", plus1(id("pos")), id("end"))),
+            assign(id("pos"), id("end")),
+          );
         }
-        if (j === lastIndex) {
-          // hasStarがtrueなら!(hasStar && path.charCodeAt(pos) === 47)は!path.charCodeAt(pos) === 47と等価だが hasStarがfalseなら確定でtrue
-          const isLastExpressionAlwaysTrueOrMatterRuntimeValue = hasStar
-          if (isLastExpressionAlwaysTrueOrMatterRuntimeValue) {
-            // !( pos !== path.length && path.charCodeAt(pos) !== 47))はpos === path.length || path.charCodeAt(pos) === 47と等価のはずです
-            updateExpects(
-              t.logicalExpression(
-                '||',
-                t.binaryExpression(
-                  '===',
-                  t.identifier('pos'),
-                  t.memberExpression(t.identifier('path'), t.identifier('length'), false)
-                ),
-                t.binaryExpression(
-                  '===',
-                  callMethod('path', 'charCodeAt', t.identifier('pos')),
-                  t.numericLiteral(47)
-                )
-              )
-            )
-          } else {
-            updateExpects(
-              t.binaryExpression(
-                '===',
-                t.identifier('pos'),
-                t.memberExpression(t.identifier('path'), t.identifier('length'), false)
-              )
-            )
-          }
-        }
+        params.set(name, [...(params.get(name) ?? []), value]);
       }
-      pushStatementToExpects(
-        t.expressionStatement(
-          resultPush(handlersRef(routePath, routeMethod, t.identifier('params')))
-        )
-      )
-      methodStatements
-        .get(routeMethod)!
-        .push(
-          t.blockStatement([
-            t.variableDeclaration('const', [
-              t.variableDeclarator(
-                t.identifier('params'),
-                callMethod('Object', 'create', t.nullLiteral())
-              ),
-            ]),
-            t.variableDeclaration('let', [
-              t.variableDeclarator(t.identifier('pos'), t.numericLiteral(0)),
-            ]),
-            ...expects,
-          ])
-        )
+      chain.when(hasStar ? isBoundary() : isEnd());
+      // 全部マッチしてから params を作る
+      chain.push(
+        declare("const", "params", createObject()),
+        ...[...params].map(([name, values]) =>
+          assign(
+            t.memberExpression(id("params"), str(name), true),
+            values
+              .map((v): t.Expression => id(v))
+              .reduce((a, b) => t.logicalExpression("||", a, b)),
+          ),
+        ),
+        append(path, method, "params"),
+      );
     }
+
+    let node = entry.root;
+    for (const segment of prefix) {
+      let child = node.children.get(segment);
+      if (!child) {node.children.set(segment, (child = createRouteNode()));}
+      node = child;
+    }
+    node.statements.push(
+      t.blockStatement([declare("let", "pos", num(prefixLength)), ...chain.root]),
+    );
   }
 
-  for (const [method, statements] of methodStatements) {
+  const body: t.Statement[] = [declare("const", "result", t.arrayExpression([]))];
+  const methodCases: t.SwitchCase[] = [];
+  for (const [method, { literals, root }] of methods) {
+    const statements = [
+      ...(literals.length > 0 ? [t.switchStatement(id("path"), literals)] : []),
+      ...(root.children.size > 0 ? emitRouteSwitch(root, 0, num(1)) : []),
+      ...root.statements,
+    ];
     if (method === METHOD_NAME_ALL) {
-      funcBody.push(...statements)
+      body.push(...statements);
     } else {
-      funcBody.push(
-        t.ifStatement(
-          t.binaryExpression('===', t.identifier('method'), t.stringLiteral(method)),
-          t.blockStatement(statements)
-        )
-      )
+      methodCases.push(
+        t.switchCase(str(method), [t.blockStatement([...statements, t.breakStatement()])]),
+      );
     }
   }
-  funcBody.push(t.returnStatement(t.identifier('result')))
-  const func = t.functionDeclaration(
-    t.identifier('match'),
-    [t.identifier('method'), t.identifier('path'), t.identifier('handlers')],
-    t.blockStatement(funcBody)
-  )
-  const file = t.file(t.program([func]))
-  return generate(file).code
-}
+  if (methodCases.length > 0) {body.push(t.switchStatement(id("method"), methodCases));}
+  body.push(t.returnStatement(id("result")));
+
+  // [handler, params, 登録順] の形で積むので、match 側の詰め替えが不要
+  const appendHandlers = t.functionDeclaration(
+    id("appendHandlers"),
+    [id("result"), id("routeHandlers"), id("params")],
+    t.blockStatement([
+      t.forOfStatement(
+        t.variableDeclaration("const", [t.variableDeclarator(id("handler"))]),
+        id("routeHandlers"),
+        t.expressionStatement(
+          call(
+            "result",
+            "push",
+            t.arrayExpression([
+              t.memberExpression(id("handler"), num(1), true),
+              id("params"),
+              t.memberExpression(id("handler"), num(0), true),
+            ]),
+          ),
+        ),
+      ),
+    ]),
+  );
+
+  return generate(
+    t.file(
+      t.program([
+        declare("const", "emptyParams", createObject()),
+        ...regexps,
+        appendHandlers,
+        t.functionDeclaration(
+          id("match"),
+          [id("method"), id("path"), id("handlers")],
+          t.blockStatement(body),
+        ),
+      ]),
+    ),
+  ).code;
+};
