@@ -10,9 +10,12 @@
     "tsx": "^4.20.5"
   },
   "dependencies": {
+    "@babel/generator": "^8.1.5",
+    "@babel/types": "^8.1.6",
     "@medley/router": "^0.2.1",
     "express": "^5.2.1",
     "find-my-way": "^9.6.0",
+    "hono": "^5.0.1",
     "koa-router": "^14.0.0",
     "koa-tree-router": "^0.13.1",
     "memoirist": "^1.1.0",

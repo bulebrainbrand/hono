@@ -1,9 +1,15 @@
+import { compile } from './AoTCompiler.ts'
+import { AoTRouter } from './AoTRouter.ts'
 import { PatternRouter } from '../../../src/router/pattern-router/index.ts'
 import { RegExpRouter } from '../../../src/router/reg-exp-router/index.ts'
 import { TrieRouter } from '../../../src/router/trie-router/index.ts'
 import type { Router } from '../../../src/router.ts'
 import type { RouterInterface } from './tool.mts'
 import { routes, handler } from './tool.mts'
+
+const aotMatcher = new Function(
+  `${compile(routes.map((route) => [route.method, route.path, handler]))}; return match`
+)() as AoTRouter<unknown>['matcher']
 
 const createHonoRouter = (name: string, router: Router<unknown>): RouterInterface => {
   for (const route of routes) {
@@ -17,6 +23,7 @@ const createHonoRouter = (name: string, router: Router<unknown>): RouterInterfac
   }
 }
 
+export const aotRouter = createHonoRouter('AoTRouter', new AoTRouter(aotMatcher))
 export const regExpRouter = createHonoRouter('RegExpRouter', new RegExpRouter())
 export const trieRouter = createHonoRouter('TrieRouter', new TrieRouter())
 export const patternRouter = createHonoRouter('PatternRouter', new PatternRouter())
