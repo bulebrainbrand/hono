@@ -25,6 +25,9 @@ const pathLength = () => member("path", "length");
 const isEnd = () => eq(id("pos"), pathLength());
 const isSlash = () => eq(call("path", "charCodeAt", id("pos")), num(47));
 const isBoundary = () => t.logicalExpression("||", isEnd(), isSlash());
+// end が -1 なら path.length、そうでなければ end
+const orPathLength = (end: string) =>
+  t.conditionalExpression(eq(id(end), minus1()), pathLength(), id(end));
 
 // ネストした if を組み立てる
 const createChain = () => {
@@ -41,57 +44,47 @@ const createChain = () => {
   };
 };
 
-type RouteNode = { statements: t.Statement[]; children: Map<string, RouteNode> };
-const createRouteNode = (): RouteNode => ({ statements: [], children: new Map() });
-
 const getStaticPrefix = (path: string) => {
   const segments = path.split("/").slice(1);
   const i = segments.findIndex((s) => s.startsWith(":") || s.includes("*"));
   return i === -1 ? segments : segments.slice(0, i);
 };
 
-const emitRouteSwitch = (node: RouteNode, depth: number, start: t.Expression): t.Statement[] => {
-  const end = `end${depth}`;
-  const segment = `segment${depth}`;
-  return [
-    declare("const", end, call("path", "indexOf", str("/"), start)),
-    declare(
-      "const",
-      segment,
-      call(
-        "path",
-        "slice",
-        start,
-        t.conditionalExpression(eq(id(end), minus1()), pathLength(), id(end)),
-      ),
-    ),
-    t.switchStatement(
-      id(segment),
-      [...node.children].map(([name, child]) =>
-        t.switchCase(str(name), [
-          t.blockStatement([
-            ...child.statements,
-            ...(child.children.size > 0
-              ? [
-                  t.ifStatement(
-                    notEq(id(end), minus1()),
-                    t.blockStatement(emitRouteSwitch(child, depth + 1, plus1(id(end)))),
-                  ),
-                ]
-              : []),
-            t.breakStatement(),
-          ]),
-        ]),
-      ),
-    ),
-  ];
+type RouteNode = { methods: Map<string, t.Statement[]>; children: Map<string, RouteNode> };
+const createRouteNode = (): RouteNode => ({ methods: new Map(), children: new Map() });
+type MethodEntry = {
+  literals: t.SwitchCase[];
+  // どの経路にも当たる `*`。元の実装と同じく、他の積み込みが終わった最後に積む
+  star: t.Statement[];
+  root: RouteNode;
+  hasTrie: boolean;
 };
 
+/*
+  生成される match() の構造:
+
+  1. 静的な経路: パス全体を 1 つの switch (path) で比べる。同時に 2 つ以上は当たらない。
+  2. 動的な経路: 静的なセグメントで組んだトライを辿り、深さごとに「経路の追加順」で積む。
+     静的な経路は 1. で解決済みなので、ここへ来るのは動的な経路だけになる。深い側
+     (=動的な経路)は追加順 = 登録順に積まれるので、match 側でのソートが要らなくなる。
+  3. メソッド: 動的な経路を登録順に積むため、メソッドの判定は最後に置く。
+*/
 export const compile = (routes: [string, string, unknown][]) => {
   const regexps: t.Statement[] = [];
-  const methods = new Map<string, { literals: t.SwitchCase[]; root: RouteNode }>();
+  const methods = new Map<string, MethodEntry>();
+  const getMethod = (method: string) => {
+    let entry = methods.get(method);
+    if (!entry) {
+      methods.set(
+        method,
+        (entry = { literals: [], star: [], root: createRouteNode(), hasTrie: false }),
+      );
+    }
+    return entry;
+  };
 
-  const append = (path: string, method: string, params = "emptyParams") =>
+  // [handler, params, 登録順] を積む。ソートが要る構成でも match 側で詰め直せるように 3 つ目を残す
+  const appendRoute = (path: string, method: string, params?: string) =>
     t.expressionStatement(
       t.callExpression(id("appendHandlers"), [
         id("result"),
@@ -100,22 +93,23 @@ export const compile = (routes: [string, string, unknown][]) => {
           str(method),
           true,
         ),
-        id(params),
+        id(params ?? "emptyParams"),
       ]),
     );
 
   for (const [method, path] of routes) {
-    let entry = methods.get(method);
-    if (!entry) {methods.set(method, (entry = { literals: [], root: createRouteNode() }));}
+    const entry = getMethod(method);
 
     if (path === "*" || path === "/*") {
-      entry.root.statements.push(append(path, method));
+      // どの分岐でも当たるので、このメソッドの最後に積む(元の実装と同じ順序になる)
+      entry.star.push(appendRoute(path, method));
       continue;
     }
+
     const hasStar = path.includes("*");
     const hasLabel = path.includes(":");
     if (!hasStar && !hasLabel) {
-      entry.literals.push(t.switchCase(str(path), [append(path, method), t.breakStatement()]));
+      entry.literals.push(t.switchCase(str(path), [appendRoute(path, method), t.breakStatement()]));
       continue;
     }
 
@@ -132,6 +126,7 @@ export const compile = (routes: [string, string, unknown][]) => {
     if (!hasLabel) {
       const endsWithStar = path.endsWith("*");
       const endsWithSlashStar = path.endsWith("/*");
+      // 末尾の `*` は直前の literal に含めない(境界だけを見る)
       const parts = path.split(splitByStarRe);
       if (endsWithStar) {
         parts.pop();
@@ -147,14 +142,11 @@ export const compile = (routes: [string, string, unknown][]) => {
           if (parts[j].endsWith("/")) {chain.when(t.unaryExpression("!", isBoundary()));}
           chain.push(
             declare("const", "index", call("path", "indexOf", str("/"), id("pos"))),
-            assign(
-              id("pos"),
-              t.conditionalExpression(eq(id("index"), minus1()), pathLength(), id("index")),
-            ),
+            assign(id("pos"), orPathLength("index")),
           );
         }
       }
-      chain.push(append(path, method));
+      chain.push(appendRoute(path, method));
     } else {
       const parts = (hasStar ? path.slice(0, -2) : path).match(splitPathRe)!;
       const params = new Map<string, string[]>();
@@ -239,38 +231,162 @@ export const compile = (routes: [string, string, unknown][]) => {
               .reduce((a, b) => t.logicalExpression("||", a, b)),
           ),
         ),
-        append(path, method, "params"),
+        appendRoute(path, method, "params"),
       );
     }
 
+    // 動的な経路は、このメソッドの列の末尾へ(= 経路の追加順に)積む
     let node = entry.root;
     for (const segment of prefix) {
       let child = node.children.get(segment);
       if (!child) {node.children.set(segment, (child = createRouteNode()));}
       node = child;
     }
-    node.statements.push(
-      t.blockStatement([declare("let", "pos", num(prefixLength)), ...chain.root]),
+    node.methods.set(
+      method,
+      (node.methods.get(method) ?? []).concat([
+        t.blockStatement([declare("let", "pos", num(prefixLength)), ...chain.root]),
+      ]),
     );
+    entry.hasTrie = true;
   }
+
+  // 深さ depth のセグメントを切り出す(end は前の深さで計算済み)
+  const segmentOf = (depth: number): t.Statement[] =>
+    depth === 0
+      ? [
+          declare("const", "end0", call("path", "indexOf", str("/"), num(1))),
+          declare("const", "segment0", call("path", "slice", num(1), orPathLength("end0"))),
+        ]
+      : [
+          declare(
+            "const",
+            `end${depth}`,
+            call("path", "indexOf", str("/"), plus1(id(`end${depth - 1}`))),
+          ),
+          declare(
+            "const",
+            `segment${depth}`,
+            call("path", "slice", plus1(id(`end${depth - 1}`)), orPathLength(`end${depth}`)),
+          ),
+        ];
+
+  // 深さごとに、静的なセグメントで case を選び、動的な経路は該当する case にだけ積む。
+  // only を渡すと、そのメソッドの経路だけを出力する(メソッドごとにトライを出すため)
+  const emitRouter = (
+    depth: number,
+    children: [string, RouteNode][],
+    only: string,
+  ): t.SwitchStatement => {
+    const end = `end${depth}`;
+    const cases = children.map(([segment, child]) => {
+      const body: t.Statement[] = [];
+      // methods は経路の追加順なので、この順に積むと登録順になる
+      for (const [method, statements] of child.methods) {
+        if (method !== only) {continue;}
+        body.push(...statements);
+      }
+      if (child.children.size > 0) {
+        body.push(
+          t.ifStatement(
+            notEq(id(end), minus1()),
+            t.blockStatement([
+              ...segmentOf(depth + 1),
+              emitRouter(depth + 1, [...child.children], only),
+            ]),
+          ),
+        );
+      }
+      return t.switchCase(str(segment), [t.blockStatement(body)]);
+    });
+    return t.switchStatement(id(`segment${depth}`), cases);
+  };
+
+  // あるメソッドの動的な経路を、深さベースのトライとして組み立てる。
+  // 先頭セグメント (`segment0`) は全メソッドで共有する
+  const emitRouterRoot = (only: string): t.Statement[] => {
+    const roots = new Map<string, RouteNode>();
+    // 静的な接頭辞を持たない経路 (`/:root` など) は深さ 0 に積まれる
+    const atRoot: t.Statement[] = [];
+    for (const entry of methods.values()) {
+      // 深さ 0 の経路は、どの先頭セグメントにも属さない
+      for (const block of entry.root.methods.get(only) ?? []) {
+        atRoot.push(block);
+      }
+      for (const [segment, child] of entry.root.children) {
+        let root = roots.get(segment);
+        if (!root) {roots.set(segment, (root = createRouteNode()));}
+        for (const [method, statements] of child.methods) {
+          if (method !== only) {continue;}
+          root.methods.set(method, (root.methods.get(method) ?? []).concat(statements));
+        }
+        for (const [name, node] of child.children) {
+          if (!root.children.has(name)) {root.children.set(name, node);}
+        }
+      }
+    }
+    return [
+      ...segmentOf(0),
+      ...atRoot,
+      ...[...roots].map(([segment, root]) => {
+        const body: t.Statement[] = [];
+        for (const statements of root.methods.values()) {
+          body.push(...statements);
+        }
+        if (root.children.size > 0) {
+          body.push(
+            t.ifStatement(
+              notEq(id("end0"), minus1()),
+              t.blockStatement([...segmentOf(1), emitRouter(1, [...root.children], only)]),
+            ),
+          );
+        }
+        return t.ifStatement(eq(id("segment0"), str(segment)), t.blockStatement(body));
+      }),
+    ];
+  };
 
   const body: t.Statement[] = [declare("const", "result", t.arrayExpression([]))];
   const methodCases: t.SwitchCase[] = [];
-  for (const [method, { literals, root }] of methods) {
-    const statements = [
-      ...(literals.length > 0 ? [t.switchStatement(id("path"), literals)] : []),
-      ...(root.children.size > 0 ? emitRouteSwitch(root, 0, num(1)) : []),
-      ...root.statements,
-    ];
+  const hasTrie = [...methods.values()].some((entry) => entry.hasTrie);
+  for (const [method, entry] of methods) {
+    // 1. 静的な経路: パス全体を比べる。当たればそのメソッドの照合は打ち切る
+    // 2. 動的な経路: 深さベースのトライ。このメソッドの経路だけを積む
+    // 3. `*` は他の積み込みが終わった最後に積む(元の実装と同じ順序になる)
+    const statements: t.Statement[] = [];
+    // 2. 動的な経路。静的な経路に当たっていれば調べない
+    const dynamic: t.Statement[] = [];
+    if (hasTrie) {
+      dynamic.push(...emitRouterRoot(method));
+    }
+    if (entry.literals.length > 0) {
+      statements.push(
+        declare("let", "matched", t.booleanLiteral(true)),
+        t.switchStatement(id("path"), [
+          ...entry.literals,
+          t.switchCase(null, [assign(id("matched"), t.booleanLiteral(false))]),
+        ]),
+        t.ifStatement(t.unaryExpression("!", id("matched")), t.blockStatement(dynamic)),
+      );
+    } else {
+      statements.push(...dynamic);
+    }
+    // 3. `*` は最後
+    statements.push(...entry.star);
     if (method === METHOD_NAME_ALL) {
-      body.push(...statements);
+      // メソッドに関係なく積む。この位置には break の対象が無い
+      for (const s of statements) {
+        body.push(s);
+      }
     } else {
       methodCases.push(
         t.switchCase(str(method), [t.blockStatement([...statements, t.breakStatement()])]),
       );
     }
   }
-  if (methodCases.length > 0) {body.push(t.switchStatement(id("method"), methodCases));}
+  if (methodCases.length > 0) {
+    body.push(t.switchStatement(id("method"), methodCases));
+  }
   body.push(t.returnStatement(id("result")));
 
   // [handler, params, 登録順] の形で積むので、match 側の詰め替えが不要
@@ -286,6 +402,7 @@ export const compile = (routes: [string, string, unknown][]) => {
             "result",
             "push",
             t.arrayExpression([
+              // routeHandlers の要素は [登録順, handler]
               t.memberExpression(id("handler"), num(1), true),
               id("params"),
               t.memberExpression(id("handler"), num(0), true),
