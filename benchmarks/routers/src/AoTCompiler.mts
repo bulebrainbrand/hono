@@ -221,33 +221,42 @@ export const compile = (routes: [string, string, unknown][]) => {
     return entry;
   };
 
-  // [handler, params, 登録順] を積む。ソートが要る構成でも match 側で詰め直せるように 3 つ目を残す
-  const appendRoute = (path: string, method: string, params?: string) =>
+  // 登録順の index で handler を参照する
+  const appendRoute = (index: number, params?: string) =>
     t.expressionStatement(
-      t.callExpression(id("appendHandlers"), [
-        id("result"),
-        t.memberExpression(
-          t.memberExpression(id("handlers"), str(path), true),
-          str(method),
-          true,
-        ),
-        id(params ?? "emptyParams"),
-      ]),
+      call(
+        "result",
+        "push",
+        t.arrayExpression([
+          t.memberExpression(id("handlers"), num(index), true),
+          id(params ?? "emptyParams"),
+          num(index),
+        ]),
+      ),
     );
 
+  let routeIndex = 0;
   for (const [method, path] of routes) {
+    const index = routeIndex++;
     const entry = getMethod(method);
 
     if (path === "*" || path === "/*") {
       // どの分岐でも当たるので、このメソッドの最後に積む(元の実装と同じ順序になる)
-      entry.star.push(appendRoute(path, method));
+      entry.star.push(appendRoute(index));
       continue;
     }
 
     const hasStar = path.includes("*");
     const hasLabel = path.includes(":");
     if (!hasStar && !hasLabel) {
-      entry.literals.push({ key: str(path), body: [appendRoute(path, method)] });
+      const literal = entry.literals.find(({ key }) =>
+        t.isStringLiteral(key) && key.value === path,
+      );
+      if (literal) {
+        literal.body.push(appendRoute(index));
+      } else {
+        entry.literals.push({ key: str(path), body: [appendRoute(index)] });
+      }
       continue;
     }
 
@@ -285,7 +294,7 @@ export const compile = (routes: [string, string, unknown][]) => {
           );
         }
       }
-      chain.push(appendRoute(path, method));
+      chain.push(appendRoute(index));
     } else {
       const parts = (hasStar ? path.slice(0, -2) : path).match(splitPathRe)!;
       const params = new Map<string, string[]>();
@@ -387,7 +396,7 @@ export const compile = (routes: [string, string, unknown][]) => {
               .reduce((a, b) => t.logicalExpression("||", a, b)),
           ),
         ),
-        appendRoute(path, method, "params"),
+        appendRoute(index, "params"),
       );
     }
 
@@ -589,36 +598,11 @@ export const compile = (routes: [string, string, unknown][]) => {
   body.push(...emitBranches(() => id("method"), methodBranches));
   body.push(t.returnStatement(id("result")));
 
-  // [handler, params, 登録順] の形で積むので、match 側の詰め替えが不要
-  const appendHandlers = t.functionDeclaration(
-    id("appendHandlers"),
-    [id("result"), id("routeHandlers"), id("params")],
-    t.blockStatement([
-      t.forOfStatement(
-        t.variableDeclaration("const", [t.variableDeclarator(id("handler"))]),
-        id("routeHandlers"),
-        t.expressionStatement(
-          call(
-            "result",
-            "push",
-            t.arrayExpression([
-              // routeHandlers の要素は [登録順, handler]
-              t.memberExpression(id("handler"), num(1), true),
-              id("params"),
-              t.memberExpression(id("handler"), num(0), true),
-            ]),
-          ),
-        ),
-      ),
-    ]),
-  );
-
   return generate(
     t.file(
       t.program([
         declare("const", "emptyParams", createObject()),
         ...regexps,
-        appendHandlers,
         t.functionDeclaration(
           id("match"),
           [id("method"), id("path"), id("handlers")],

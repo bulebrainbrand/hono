@@ -46,9 +46,9 @@ const checkOptionalParameter = (path: string): string[] | null => {
   return results;
 };
 
-type Handlers<T> = Record<string, Record<string, [number, T][]>>;
+type Routes = Record<string, Record<string, number[]>>;
 // 3番目の要素は登録順(Hono は先頭の2要素しか使わない)
-type Matcher<T> = (method: string, path: string, handlers: Handlers<T>) => [T, Params, number][];
+type Matcher<T> = (method: string, path: string, handlers: T[]) => [T, Params, number][];
 
 // 登録順に積む(= ソート不要)生成コードで、順序が崩れる登録が含まれるか。
 //
@@ -58,7 +58,7 @@ type Matcher<T> = (method: string, path: string, handlers: Handlers<T>) => [T, P
 //   - 深い経路と、最後がワイルドカードの経路 (`/static/*` など)
 // だけ。生成コードは前者を「登録順」に積み、後者はトライの浅い側で積むので、
 // 深さごとに登録順が単調であればソートは要らない。
-const needsSort = (routes: Handlers<unknown>): boolean => {
+const needsSort = (routes: Routes): boolean => {
   // メソッド -> 動的な経路(とワイルドカード)の [深さ, 登録順]
   const orders = new Map<string, [number, number][]>();
   for (const path in routes) {
@@ -72,7 +72,7 @@ const needsSort = (routes: Handlers<unknown>): boolean => {
       if (!order) {
         orders.set(method, (order = []));
       }
-      for (const [index] of routes[path][method]) {
+      for (const index of routes[path][method]) {
         order.push([depth, index]);
       }
     }
@@ -94,8 +94,8 @@ const needsSort = (routes: Handlers<unknown>): boolean => {
 
 export class AoTRouter<T> implements Router<T> {
   name: string = 'AoTRouter';
-  routes: Handlers<T> = {};
-  index: number = 0;
+  routes: Routes = {};
+  handlers: T[] = [];
   matcher: Matcher<T>;
   sorted: boolean;
   constructor(matcher: Matcher<T>) {
@@ -112,24 +112,29 @@ export class AoTRouter<T> implements Router<T> {
       throw new UnsupportedPathError(path);
     }
 
-    for (const p of checkOptionalParameter(path) ?? [path]) {
+    const paths = checkOptionalParameter(path) ?? [path];
+    for (const p of paths) {
       if (p.includes(':')) {
         const target = p.endsWith('/*') ? p.slice(0, -2) : p;
         if ((target.match(splitPathRe) || []).join('') !== target) {
           throw new UnsupportedPathError(path);
         }
       }
-      ((this.routes[p] ??= {})[method] ??= []).push([this.index++, handler]);
+    }
+
+    const index = this.handlers.push(handler) - 1;
+    for (const p of paths) {
+      ((this.routes[p] ??= {})[method] ??= []).push(index);
     }
 
     // 生成された matcher は動的な経路を登録順に積むので、崩れる登録が来たときだけソートに切り替える
     if (this.sorted) {
-      this.sorted = !needsSort(this.routes);
+      this.sorted = needsSort(this.routes);
     }
   }
 
   match(method: string, path: string): Result<T> {
-    const matches = this.matcher(method, path, this.routes);
+    const matches = this.matcher(method, path, this.handlers);
     if (matches.length > 1 && this.sorted) {
       matches.sort((a, b) => a[2] - b[2]);
     }
