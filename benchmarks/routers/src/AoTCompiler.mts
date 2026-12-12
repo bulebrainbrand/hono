@@ -51,20 +51,6 @@ const getStaticPrefix = (path: string) => {
   return i === -1 ? segments : segments.slice(0, i);
 };
 
-// セグメント文字列 -> 整数。衝突しても呼び出し側で文字列に戻して再検証する
-// 符号なしに揃えて、負の数を switch の case に使わないようにする
-const segmentHash = (segment: string) => {
-  let h = 0;
-  for (let i = 0; i < segment.length; i++) {
-    h = (h * 31 + segment.charCodeAt(i)) | 0;
-  }
-  return h >>> 0;
-};
-
-// この数より分岐が多いと、文字列 switch よりハッシュ + 整数 switch が速い
-// (V8 14.6 実測: 4 本以下は文字列 switch、8 本以上はハッシュの方が速い)
-const HASH_SWITCH_THRESHOLD = 6;
-
 type RouteCode = {
   statements: t.Statement[];
   sharedLabel?: { prefixLength: number; value: string; tail: t.Statement[] };
@@ -72,11 +58,144 @@ type RouteCode = {
 type RouteNode = { methods: Map<string, RouteCode[]>; children: Map<string, RouteNode> };
 const createRouteNode = (): RouteNode => ({ methods: new Map(), children: new Map() });
 type MethodEntry = {
-  literals: t.SwitchCase[];
+  literals: { key: t.Expression; body: t.Statement[] }[];
   // どの経路にも当たる `*`。元の実装と同じく、他の積み込みが終わった最後に積む
   star: t.Statement[];
   root: RouteNode;
   hasTrie: boolean;
+};
+
+// case がこの数未満の switch は if / else if に展開する。
+// 分岐が少ないと jump table や二分探索の利点が無く、比較の連鎖の方が軽い。閾値はベンチで決める
+const SWITCH_THRESHOLD = 4;
+
+// discriminant は呼ぶたびに新しい AST を返す(ノードの共有を避ける)。
+// fallback はどの分岐にも当たらなかったときの文(switch なら default)
+const emitBranches = (
+  discriminant: () => t.Expression,
+  branches: { key: t.Expression; body: t.Statement[] }[],
+  fallback: t.Statement[] = [],
+): t.Statement[] => {
+  if (branches.length === 0) {return fallback;}
+  if (branches.length < SWITCH_THRESHOLD) {
+    let tail: t.Statement | null = fallback.length > 0 ? t.blockStatement(fallback) : null;
+    for (let i = branches.length - 1; i >= 0; i--) {
+      tail = t.ifStatement(
+        eq(discriminant(), branches[i].key),
+        t.blockStatement(branches[i].body),
+        tail,
+      );
+    }
+    return [tail!];
+  }
+  return [
+    t.switchStatement(discriminant(), [
+      ...branches.map(({ key, body }) =>
+        t.switchCase(key, [t.blockStatement([...body, t.breakStatement()])]),
+      ),
+      ...(fallback.length > 0 ? [t.switchCase(null, fallback)] : []),
+    ]),
+  ];
+};
+
+// ---- トライのセグメント分岐 ----
+// セグメントは params の値には使わない(値は別に value${j} として slice している)ので、
+// slice もハッシュも作らず、境界 (start/end) だけ求めて
+// 「長さ / charCodeAt」の整数 switch で候補を絞り、最後に startsWith で検証する。
+
+const startOf = (d: number) => id(`start${d}`);
+const endOf = (d: number) => id(`end${d}`);
+// 最後のセグメントなら end が path.length になる
+const hasMore = (d: number) => notEq(endOf(d), pathLength());
+
+// 深さ d のセグメントの境界だけ求める。slice もハッシュも作らない
+const boundsOf = (depth: number): t.Statement[] => [
+  declare("const", `start${depth}`, depth === 0 ? num(1) : plus1(endOf(depth - 1))),
+  declare("let", `end${depth}`, call("path", "indexOf", str("/"), startOf(depth))),
+  t.ifStatement(eq(endOf(depth), minus1()), assign(endOf(depth), pathLength())),
+];
+
+type Candidate = { segment: string; body: t.Statement[] };
+type Feature = { kind: "length" } | { kind: "char"; index: number };
+
+const keyOf = (f: Feature, s: string) =>
+  f.kind === "length" ? s.length : s.charCodeAt(f.index);
+
+const groupBy = (cands: Candidate[], f: Feature) => {
+  const groups = new Map<number, Candidate[]>();
+  for (const c of cands) {
+    const key = keyOf(f, c.segment);
+    const group = groups.get(key);
+    if (group) {group.push(c);} else {groups.set(key, [c]);}
+  }
+  return groups;
+};
+
+// 最大グループが最小になる特徴を選ぶ(同点は二乗和が小さい方)
+const pickFeature = (cands: Candidate[]): Feature => {
+  const minLength = Math.min(...cands.map((c) => c.segment.length));
+  const features: Feature[] = [{ kind: "length" }];
+  // minLength 未満の位置だけ。短い候補にとっては範囲外(次のセグメント)を読むことになる
+  for (let i = 0; i < minLength; i++) {features.push({ kind: "char", index: i });}
+  let best!: Feature;
+  let bestMax = Infinity;
+  let bestSquares = Infinity;
+  for (const f of features) {
+    const sizes = [...groupBy(cands, f).values()].map((g) => g.length);
+    if (sizes.length === 1) {continue;} // 割れない特徴
+    const max = Math.max(...sizes);
+    const squares = sizes.reduce((n, s) => n + s * s, 0);
+    if (max < bestMax || (max === bestMax && squares < bestSquares)) {
+      best = f;
+      bestMax = max;
+      bestSquares = squares;
+    }
+  }
+  return best; // 互いに異なる 2 個以上なら、長さか文字位置のどれかで必ず割れる
+};
+
+const emitSegmentSwitch = (
+  depth: number,
+  cands: Candidate[],
+  lengthKnown = false,
+): t.Statement[] => {
+  if (cands.length < SWITCH_THRESHOLD) {
+    // 少数なら絞り込まず、長さ → startsWith を順に確かめる if / else if にする
+    let tail: t.Statement | null = null;
+    for (let i = cands.length - 1; i >= 0; i--) {
+      const { segment, body } = cands[i];
+      const checks: t.Expression[] = [];
+      if (!lengthKnown) {
+        checks.push(
+          eq(endOf(depth), t.binaryExpression("+", startOf(depth), num(segment.length))),
+        );
+      }
+      // 絞り込みは候補選びだけなので、最後に必ず全体を検証する
+      checks.push(call("path", "startsWith", str(segment), startOf(depth)));
+      tail = t.ifStatement(
+        checks.reduce((a, b) => t.logicalExpression("&&", a, b)),
+        t.blockStatement(body),
+        tail,
+      );
+    }
+    return [tail!];
+  }
+  const feature = pickFeature(cands);
+  const discriminant = () =>
+    feature.kind === "length"
+      ? t.binaryExpression("-", endOf(depth), startOf(depth))
+      : call(
+          "path",
+          "charCodeAt",
+          feature.index === 0
+            ? startOf(depth)
+            : t.binaryExpression("+", startOf(depth), num(feature.index)),
+        );
+  const branches = [...groupBy(cands, feature)].map(([key, group]) => ({
+    key: num(key),
+    body: emitSegmentSwitch(depth, group, lengthKnown || feature.kind === "length"),
+  }));
+  return emitBranches(discriminant, branches);
 };
 
 /*
@@ -128,7 +247,7 @@ export const compile = (routes: [string, string, unknown][]) => {
     const hasStar = path.includes("*");
     const hasLabel = path.includes(":");
     if (!hasStar && !hasLabel) {
-      entry.literals.push(t.switchCase(str(path), [appendRoute(path, method), t.breakStatement()]));
+      entry.literals.push({ key: str(path), body: [appendRoute(path, method)] });
       continue;
     }
 
@@ -298,59 +417,6 @@ export const compile = (routes: [string, string, unknown][]) => {
     entry.hasTrie = true;
   }
 
-  // 深さ depth のセグメントを切り出す(end は前の深さで計算済み)。
-  // hashed なら、分岐用にハッシュも同時に用意する
-  const segmentOf = (depth: number, hashed = false): t.Statement[] => {
-    const segment = `segment${depth}`;
-    const body: t.Statement[] = [
-      depth === 0
-        ? declare("const", "end0", call("path", "indexOf", str("/"), num(1)))
-        : declare(
-            "const",
-            `end${depth}`,
-            call("path", "indexOf", str("/"), plus1(id(`end${depth - 1}`))),
-          ),
-      depth === 0
-        ? declare("const", segment, call("path", "slice", num(1), orPathLength("end0")))
-        : declare(
-            "const",
-            segment,
-            call("path", "slice", plus1(id(`end${depth - 1}`)), orPathLength(`end${depth}`)),
-          ),
-    ];
-    if (hashed) {
-      // 分岐が多い深さでは、セグメントをハッシュして整数で比べる方が速い
-      body.push(
-        declare("let", `hash${depth}`, num(0)),
-        t.forStatement(
-          declare("let", "i", num(0)),
-          t.binaryExpression("<", id("i"), member(segment, "length")),
-          t.updateExpression("++", id("i")),
-          t.expressionStatement(
-            t.assignmentExpression(
-              "=",
-              id(`hash${depth}`),
-              t.binaryExpression(
-                ">>>",
-                t.binaryExpression(
-                  "|",
-                  t.binaryExpression(
-                    "+",
-                    t.binaryExpression("*", id(`hash${depth}`), num(31)),
-                    call(segment, "charCodeAt", id("i")),
-                  ),
-                  num(0),
-                ),
-                num(0),
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-    return body;
-  };
-
   const emitRouteCodes = (routeCodes: RouteCode[]) => {
     const statements: t.Statement[] = [];
     for (let i = 0; i < routeCodes.length; ) {
@@ -413,10 +479,9 @@ export const compile = (routes: [string, string, unknown][]) => {
     depth: number,
     children: [string, RouteNode][],
     only: string,
-  ): { node: t.SwitchStatement; routes: number } => {
-    const end = `end${depth}`;
+  ): { statements: t.Statement[]; routes: number } => {
     let routes = 0;
-    const bodies: { segment: string; body: t.Statement[] }[] = [];
+    const candidates: Candidate[] = [];
     for (const [segment, child] of children) {
       const body: t.Statement[] = [];
       // methods は経路の追加順なので、この順に積むと登録順になる
@@ -433,11 +498,8 @@ export const compile = (routes: [string, string, unknown][]) => {
           subtreeRoutes += deeper.routes;
           body.push(
             t.ifStatement(
-              notEq(id(end), minus1()),
-              t.blockStatement([
-                ...segmentOf(depth + 1, child.children.size > HASH_SWITCH_THRESHOLD),
-                deeper.node,
-              ]),
+              hasMore(depth),
+              t.blockStatement([...boundsOf(depth + 1), ...deeper.statements]),
             ),
           );
         }
@@ -445,26 +507,13 @@ export const compile = (routes: [string, string, unknown][]) => {
       // このメソッドに経路が無いセグメントは、何もしない case にしかならない
       if (subtreeRoutes === 0) {continue;}
       routes += subtreeRoutes;
-      bodies.push({ segment, body: [...body, t.breakStatement()] });
+      candidates.push({ segment, body });
     }
-
-    const hashed = bodies.length > HASH_SWITCH_THRESHOLD;
-    const key = hashed ? id(`hash${depth}`) : id(`segment${depth}`);
-    const cases = bodies.map(({ segment, body }) =>
-      // ハッシュが衝突しても、元の文字列で確かめてから積む
-      t.switchCase(hashed ? num(segmentHash(segment)) : str(segment), [
-        t.blockStatement(
-          hashed
-            ? [t.ifStatement(eq(id(`segment${depth}`), str(segment)), t.blockStatement(body))]
-            : body,
-        ),
-      ]),
-    );
-    return { node: t.switchStatement(key, cases), routes };
+    return { statements: candidates.length > 0 ? emitSegmentSwitch(depth, candidates) : [], routes };
   };
 
   // あるメソッドの動的な経路を、深さベースのトライとして組み立てる。
-  // 先頭セグメント (`segment0`) は全メソッドで共有する
+  // 先頭セグメント (深さ 0) は全メソッドで共有する
   const emitRouterRoot = (only: string): t.Statement[] => {
     const roots = new Map<string, RouteNode>();
     // 静的な接頭辞を持たない経路 (`/:root` など) は深さ 0 に積まれる
@@ -484,7 +533,7 @@ export const compile = (routes: [string, string, unknown][]) => {
         }
       }
     }
-    const rootBodies: { segment: string; body: t.Statement[] }[] = [];
+    const candidates: Candidate[] = [];
     for (const [segment, root] of roots) {
       const body: t.Statement[] = [];
       const routeCodes: RouteCode[] = [];
@@ -500,77 +549,44 @@ export const compile = (routes: [string, string, unknown][]) => {
           routes += deeper.routes;
           body.push(
             t.ifStatement(
-              notEq(id("end0"), minus1()),
-              t.blockStatement([
-                ...segmentOf(1, root.children.size > HASH_SWITCH_THRESHOLD),
-                deeper.node,
-              ]),
+              hasMore(0),
+              t.blockStatement([...boundsOf(1), ...deeper.statements]),
             ),
           );
         }
       }
       // このメソッドに経路が無いセグメントは、何もしない case にしかならない
       if (routes === 0) {continue;}
-      rootBodies.push({ segment, body: [...body, t.breakStatement()] });
+      candidates.push({ segment, body });
     }
-    if (rootBodies.length === 0) {
-      return [...segmentOf(0), ...atRoot];
+    // 先頭セグメントで分岐するものが無ければ、境界を求める必要も無い
+    if (candidates.length === 0) {
+      return atRoot;
     }
-    // 先頭セグメントの分岐が多いなら、ハッシュして整数で比べる
-    const hashed = rootBodies.length > HASH_SWITCH_THRESHOLD;
-    const cases = rootBodies.map(({ segment, body }) =>
-      t.switchCase(hashed ? num(segmentHash(segment)) : str(segment), [
-        t.blockStatement(
-          hashed ? [t.ifStatement(eq(id("segment0"), str(segment)), t.blockStatement(body))] : body,
-        ),
-      ]),
-    );
-    return [
-      ...segmentOf(0, hashed),
-      ...atRoot,
-      t.switchStatement(hashed ? id("hash0") : id("segment0"), cases),
-    ];
+    return [...boundsOf(0), ...atRoot, ...emitSegmentSwitch(0, candidates)];
   };
 
   const body: t.Statement[] = [declare("const", "result", t.arrayExpression([]))];
-  const methodCases: t.SwitchCase[] = [];
+  const methodBranches: { key: t.Expression; body: t.Statement[] }[] = [];
   for (const [method, entry] of methods) {
     // 1. 静的な経路: パス全体を比べる。当たればそのメソッドの照合は打ち切る
     // 2. 動的な経路: 深さベースのトライ。このメソッドの経路だけを積む
     // 3. `*` は他の積み込みが終わった最後に積む(元の実装と同じ順序になる)
-    const statements: t.Statement[] = [];
-    // 2. 動的な経路。静的な経路に当たっていれば調べない
+    // 2. は静的な経路に当たらなかったときだけ調べる(fallback)。
     // このメソッド自身がトライを持つ場合だけ出す(無ければ空文や空分岐が残る)
     const dynamic: t.Statement[] = entry.hasTrie ? emitRouterRoot(method) : [];
-    if (entry.literals.length > 0) {
-      // 静的な経路に当たらなかったときだけ動的な経路を調べる。
-      // default は「どの case にも当たらなかったとき」なので、その中に直接置けば
-      // matched フラグを持ち回る必要が無い
-      statements.push(
-        t.switchStatement(id("path"), [
-          ...entry.literals,
-          ...(dynamic.length > 0 ? [t.switchCase(null, dynamic)] : []),
-        ]),
-      );
-    } else {
-      statements.push(...dynamic);
-    }
-    // 3. `*` は最後
-    statements.push(...entry.star);
+    const statements: t.Statement[] = [
+      ...emitBranches(() => id("path"), entry.literals, dynamic),
+      ...entry.star,
+    ];
     if (method === METHOD_NAME_ALL) {
-      // メソッドに関係なく積む。この位置には break の対象が無い
-      for (const s of statements) {
-        body.push(s);
-      }
+      // メソッドに関係なく積む
+      body.push(...statements);
     } else {
-      methodCases.push(
-        t.switchCase(str(method), [t.blockStatement([...statements, t.breakStatement()])]),
-      );
+      methodBranches.push({ key: str(method), body: statements });
     }
   }
-  if (methodCases.length > 0) {
-    body.push(t.switchStatement(id("method"), methodCases));
-  }
+  body.push(...emitBranches(() => id("method"), methodBranches));
   body.push(t.returnStatement(id("result")));
 
   // [handler, params, 登録順] の形で積むので、match 側の詰め替えが不要
