@@ -58,18 +58,17 @@ type Route =
   // lastOnly は「そのラベルがパスの末尾」
   | { plain: true; lastOnly: boolean; body: t.Statement[] };
 type RouteNode = {
+  // このノードのパスそのものに当たる静的な経路
+  literal: t.Statement[];
   routes: Route[];
-  literals: Map<string, t.Statement[]>;
   children: Map<string, RouteNode>;
 };
 const createRouteNode = (): RouteNode => ({
+  literal: [],
   routes: [],
-  literals: new Map(),
   children: new Map(),
 });
 type MethodEntry = {
-  // トライに入れた経路のパス。静的な経路に当たったときに、続けて調べるかの判定に使う
-  dynamicPaths: string[];
   // どの経路にも当たる `*`
   star: t.Statement[];
   root: RouteNode;
@@ -102,14 +101,7 @@ const emitBranches = (
     t.switchStatement(
       discriminant(),
       branches.map(({ key, body }) =>
-        t.switchCase(
-          key,
-          [
-            t.blockStatement(
-              body.at(-1)?.type === "BreakStatement" ? body : [...body, t.breakStatement()],
-            ),
-          ],
-        ),
+        t.switchCase(key, [t.blockStatement([...body, t.breakStatement()])]),
       ),
     ),
   ];
@@ -120,21 +112,6 @@ const emitTrieBranches = (
   branches: Branch[],
 ): t.Statement[] =>
   branches.length === 1 ? branches[0].body : emitBranches(discriminant, branches);
-
-// 動的な経路 route が、静的なパス path に当たる可能性があるか。
-// false を返すのは絶対に当たらないときだけ(判定しきれないものは true)
-const mayMatch = (route: string, path: string) => {
-  const expected = route.split("/");
-  const actual = path.split("/");
-  for (let i = 0; i < expected.length; i++) {
-    const segment = expected[i];
-    if (segment === "*" && i === expected.length - 1) {return true;}
-    if (/[*{?]/.test(segment)) {return true;}
-    if (i >= actual.length) {return false;}
-    if (segment.startsWith(":") ? actual[i] === "" : segment !== actual[i]) {return false;}
-  }
-  return expected.length === actual.length;
-};
 
 // result を登録順 (index 順) に並べる。要素は少なく、ほぼ整列済みなので挿入ソートにする。
 // 整列済みなら比較だけで終わり、何も確保しない
@@ -225,7 +202,7 @@ const compressRouteNode = (node: RouteNode) => {
     let compressedChild = child;
     while (
       compressedChild.routes.length === 0 &&
-      compressedChild.literals.size === 0 &&
+      compressedChild.literal.length === 0 &&
       compressedChild.children.size === 1
     ) {
       const next = compressedChild.children.entries().next().value;
@@ -242,12 +219,17 @@ const compressRouteNode = (node: RouteNode) => {
   }
 };
 
-const hasDynamicRoute = (node: RouteNode): boolean =>
-  node.routes.length > 0 || [...node.children.values()].some(hasDynamicRoute);
+type Candidate = { prefix: string; consumed: number; child: RouteNode };
 
-const isPrefixBoundary = (prefix: string): t.Expression =>
+// parent までは照合済みなので、増えた部分だけを調べる
+const matchesPrefix = (parent: string, prefix: string): t.Expression =>
   and(
-    call("path", "startsWith", str(prefix)),
+    call(
+      "path",
+      "startsWith",
+      str(prefix.slice(parent.length)),
+      ...(parent ? [num(parent.length)] : []),
+    ),
     t.logicalExpression(
       "||",
       eq(pathLength(), num(prefix.length)),
@@ -255,116 +237,30 @@ const isPrefixBoundary = (prefix: string): t.Expression =>
     ),
   );
 
-const hasLiteralRoute = (node: RouteNode): boolean =>
-  node.literals.size > 0 || [...node.children.values()].some(hasLiteralRoute);
-
-const emitStaticLiteral = (
-  path: string,
-  body: t.Statement[],
-  dynamicPaths: string[],
-  hasDynamic: boolean,
-  usesLabel: { value: boolean },
-): t.Statement => {
-  const skip = hasDynamic && !dynamicPaths.some((route) => mayMatch(route, path));
-  usesLabel.value ||= skip;
-  return t.ifStatement(
-    eq(id("path"), str(path)),
-    t.blockStatement(skip ? [...body, t.breakStatement(id("matched_static"))] : body),
+// 兄弟の prefix はどれか 1 つにしか当たらないので else if でつなぐ
+const elseChain = (ifs: t.IfStatement[]): t.IfStatement =>
+  ifs.reduceRight((alternate, { test, consequent }) =>
+    t.ifStatement(test, consequent, alternate),
   );
-};
 
-const emitStaticNode = (
-  node: RouteNode,
-  prefix: string,
-  dynamicPaths: string[],
-  hasDynamic: boolean,
-  usesLabel: { value: boolean },
-): t.Statement[] => {
-  const own = [...node.literals].map(([path, body]) =>
-    emitStaticLiteral(path, body, dynamicPaths, hasDynamic, usesLabel),
-  );
-  const candidates = [...node.children]
-    .filter(([, child]) => hasLiteralRoute(child))
-    .map(([segment, child]) => ({ prefix: `${prefix}/${segment}`, child }));
-  if (candidates.length === 0) {return own;}
-
-  const shortestLength = Math.min(...candidates.map(({ prefix: path }) => path.length));
-  let charIndex = Math.min(prefix.length + 1, shortestLength - 1);
-  let bestDistinctCodes = 0;
-  for (let index = prefix.length + 1; index < shortestLength; index++) {
-    const distinctCodes = new Set(candidates.map(({ prefix: path }) => path.charCodeAt(index))).size;
-    if (distinctCodes > bestDistinctCodes) {
-      bestDistinctCodes = distinctCodes;
-      charIndex = index;
-    }
-  }
-  const byCharCode = new Map<number, typeof candidates>();
-  for (const candidate of candidates) {
-    const code = candidate.prefix.charCodeAt(charIndex);
-    const group = byCharCode.get(code);
-    if (group) {group.push(candidate);} else {byCharCode.set(code, [candidate]);}
-  }
-  const branches = [...byCharCode].map(([code, group]) => ({
-    key: num(code),
-    body: group.map(({ prefix: childPrefix, child }) => {
-      const literalBody = child.literals.get(childPrefix);
-      if (literalBody !== undefined && child.children.size === 0) {
-        return emitStaticLiteral(
-          childPrefix,
-          literalBody,
-          dynamicPaths,
-          hasDynamic,
-          usesLabel,
-        );
-      }
-      return t.ifStatement(
-        isPrefixBoundary(childPrefix),
-        t.blockStatement(emitStaticNode(child, childPrefix, dynamicPaths, hasDynamic, usesLabel)),
+const emitChild = (parent: string, { prefix, consumed, child }: Candidate): t.IfStatement =>
+  // 静的な経路しか無い末端は、全体を 1 回比較するだけでよい
+  child.routes.length === 0 && child.children.size === 0
+    ? t.ifStatement(eq(id("path"), str(prefix)), t.blockStatement(child.literal))
+    : t.ifStatement(
+        matchesPrefix(parent, prefix),
+        t.blockStatement(emitNode(child, prefix, consumed)),
       );
-    }),
+
+const emitChildren = (node: RouteNode, prefix: string, consumed: number): t.Statement[] => {
+  const candidates: Candidate[] = [...node.children].map(([label, child]) => ({
+    prefix: `${prefix}/${label}`,
+    consumed: consumed + label.split("/").length,
+    child,
   }));
-  return [
-    ...own,
-    ...emitTrieBranches(() => call("path", "charCodeAt", num(charIndex)), branches),
-  ];
-};
-
-const emitTrie = (
-  root: RouteNode,
-  dynamicPaths: string[],
-  dynamic: t.Statement[],
-): t.Statement[] => {
-  if (!hasLiteralRoute(root)) {return dynamic;}
-  const usesLabel = { value: false };
-  const literals = emitStaticNode(root, "", dynamicPaths, dynamic.length > 0, usesLabel);
-  const statements = [...literals, ...dynamic];
-  return usesLabel.value
-    ? [t.labeledStatement(id("matched_static"), t.blockStatement(statements))]
-    : statements;
-};
-
-const emitPrefixChildren = (
-  prefix: string,
-  consumed: number,
-  children: [string, RouteNode][],
-): t.Statement[] => {
-  const candidates = children
-    .filter(([, child]) => hasDynamicRoute(child))
-    .map(([label, child]) => ({
-      prefix: `${prefix}/${label}`,
-      consumed: consumed + label.split("/").length,
-      child,
-    }));
   if (candidates.length === 0) {return [];}
-  if (candidates.length < SWITCH_THRESHOLD) {
-    return candidates.map(({ prefix: childPrefix, consumed: childDepth, child }) =>
-      t.ifStatement(
-        isPrefixBoundary(childPrefix),
-        t.blockStatement(emitNode(child, childPrefix, childDepth, true)),
-      ),
-    );
-  }
 
+  // 子どうしがいちばんよく分かれる位置の文字で分岐する
   const shortestLength = Math.min(...candidates.map(({ prefix: p }) => p.length));
   let charIndex = Math.min(prefix.length + 1, shortestLength - 1);
   let bestDistinctCodes = 0;
@@ -375,7 +271,7 @@ const emitPrefixChildren = (
       charIndex = index;
     }
   }
-  const byCharCode = new Map<number, typeof candidates>();
+  const byCharCode = new Map<number, Candidate[]>();
   for (const candidate of candidates) {
     const code = candidate.prefix.charCodeAt(charIndex);
     const group = byCharCode.get(code);
@@ -385,53 +281,47 @@ const emitPrefixChildren = (
     () => call("path", "charCodeAt", num(charIndex)),
     [...byCharCode].map(([code, group]) => ({
       key: num(code),
-      body: group.map(({ prefix: childPrefix, consumed: childDepth, child }) =>
-        t.ifStatement(
-          isPrefixBoundary(childPrefix),
-          t.blockStatement(emitNode(child, childPrefix, childDepth, true)),
-        ),
-      ),
+      body: [elseChain(group.map((candidate) => emitChild(prefix, candidate)))],
     })),
   );
 };
 
-function emitNode(
-  node: RouteNode,
-  prefix: string,
-  consumed: number,
-  prefixChecked = false,
-): t.Statement[] {
-  const routeStatements =
-    node.routes.length === 0
-      ? []
-      : [
-          ...(node.routes.some((route) => route.plain)
-            ? boundsOfPrefix(consumed, prefix.length)
-            : []),
-          ...emitRoutes(node.routes, consumed),
-        ];
-  const own =
-    node.routes.length === 0
-      ? []
-      : prefixChecked
-        ? routeStatements
-        : [
-            t.ifStatement(
-              isPrefixBoundary(prefix),
-              t.blockStatement(routeStatements),
-            ),
-          ];
-  return [
-    ...own,
-    ...emitPrefixChildren(prefix, consumed, [...node.children]),
-  ];
+// path が prefix まで一致していると分かっている状態の中身を作る。
+// 静的な経路・子ノード・動的な経路を 1 回の走査でまとめて出すので、同じ prefix を調べ直さない
+function emitNode(node: RouteNode, prefix: string, consumed: number): t.Statement[] {
+  const statements: t.Statement[] = [];
+  const children = emitChildren(node, prefix, consumed);
+  if (node.literal.length === 0) {
+    statements.push(...children);
+  } else {
+    // ここで完全一致したなら、より長い子には当たらないので else に置く。
+    // ルート直下だけは prefix が "" なので "/" と比較する
+    statements.push(
+      t.ifStatement(
+        prefix ? eq(pathLength(), num(prefix.length)) : eq(id("path"), str("/")),
+        t.blockStatement(node.literal),
+        children.length === 0
+          ? null
+          : children.length === 1
+            ? children[0]
+            : t.blockStatement(children),
+      ),
+    );
+  }
+  if (node.routes.length > 0) {
+    if (node.routes.some((route) => route.plain)) {
+      statements.push(...boundsOfPrefix(consumed, prefix.length));
+    }
+    statements.push(...emitRoutes(node.routes, consumed));
+  }
+  return statements;
 }
 
 /*
   生成される match() の構造:
 
   1. 静的・動的な経路を同じ trie に格納し、単一子の静的ノードを圧縮する。
-  2. 静的な経路は trie の枝で判定し、動的 prefix に到達するまで境界計算をしない。
+  2. trie を 1 回だけたどる。prefix の確認はノードごとに 1 回で、子は増えた部分だけを調べる。
   3. メソッド: ALL の経路を先に、リクエストのメソッドの経路を後に積む。
   4. 整列: 1〜3 の積み順は登録順とは限らないので、最後に index で整列する(Hono はこの順に実行する)。
 */
@@ -441,10 +331,7 @@ export const compile = (routes: [string, string, unknown][]) => {
   const getMethod = (method: string) => {
     let entry = methods.get(method);
     if (!entry) {
-      methods.set(
-        method,
-        (entry = { dynamicPaths: [], star: [], root: createRouteNode() }),
-      );
+      methods.set(method, (entry = { star: [], root: createRouteNode() }));
     }
     return entry;
   };
@@ -463,6 +350,17 @@ export const compile = (routes: [string, string, unknown][]) => {
       ),
     );
 
+  // segments に対応するノードを返す(無ければ作る)
+  const getNode = (root: RouteNode, segments: string[]) => {
+    let node = root;
+    for (const segment of segments) {
+      let child = node.children.get(segment);
+      if (!child) {node.children.set(segment, (child = createRouteNode()));}
+      node = child;
+    }
+    return node;
+  };
+
   let routeIndex = 0;
   for (const [method, path] of routes) {
     const index = routeIndex++;
@@ -477,17 +375,9 @@ export const compile = (routes: [string, string, unknown][]) => {
     const hasStar = path.includes("*");
     const hasLabel = path.includes(":");
     if (!hasStar && !hasLabel) {
-      let node = entry.root;
-      if (path !== "/") {
-        for (const segment of path.slice(1).split("/")) {
-          let child = node.children.get(segment);
-          if (!child) {node.children.set(segment, (child = createRouteNode()));}
-          node = child;
-        }
-      }
-      const literal = node.literals.get(path);
-      if (literal) {literal.push(appendRoute(index));}
-      else {node.literals.set(path, [appendRoute(index)]);}
+      getNode(entry.root, path === "/" ? [] : path.slice(1).split("/")).literal.push(
+        appendRoute(index),
+      );
       continue;
     }
 
@@ -649,14 +539,7 @@ export const compile = (routes: [string, string, unknown][]) => {
       );
     }
 
-    entry.dynamicPaths.push(path);
-    let node = entry.root;
-    for (const segment of prefix) {
-      let child = node.children.get(segment);
-      if (!child) {node.children.set(segment, (child = createRouteNode()));}
-      node = child;
-    }
-    node.routes.push(
+    getNode(entry.root, prefix).routes.push(
       plain
         ? { plain: true, lastOnly: plain.lastOnly, body: chain.root }
         : {
@@ -672,11 +555,8 @@ export const compile = (routes: [string, string, unknown][]) => {
   const methodBranches: Branch[] = [];
   for (const [method, entry] of methods) {
     compressRouteNode(entry.root);
-    // 静的な経路 → 動的な経路 → `*` の順に積んで、最後に登録順へ整列する
-    const statements: t.Statement[] = [
-      ...emitTrie(entry.root, entry.dynamicPaths, emitNode(entry.root, "", 0)),
-      ...entry.star,
-    ];
+    // trie → `*` の順に積んで、最後に登録順へ整列する
+    const statements: t.Statement[] = [...emitNode(entry.root, "", 0), ...entry.star];
     if (method === METHOD_NAME_ALL) {
       // メソッドに関係なく積む
       body.push(...statements);
