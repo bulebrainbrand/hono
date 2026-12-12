@@ -57,10 +57,17 @@ type Route =
   // 静的な接頭辞の直後が正規表現なしの `:label`。セグメントの境界と slice を共有できる。
   // lastOnly は「そのラベルがパスの末尾」
   | { plain: true; lastOnly: boolean; body: t.Statement[] };
-type RouteNode = { routes: Route[]; children: Map<string, RouteNode> };
-const createRouteNode = (): RouteNode => ({ routes: [], children: new Map() });
-type MethodEntry = {
+type RouteNode = {
+  routes: Route[];
   literals: Map<string, t.Statement[]>;
+  children: Map<string, RouteNode>;
+};
+const createRouteNode = (): RouteNode => ({
+  routes: [],
+  literals: new Map(),
+  children: new Map(),
+});
+type MethodEntry = {
   // トライに入れた経路のパス。静的な経路に当たったときに、続けて調べるかの判定に使う
   dynamicPaths: string[];
   // どの経路にも当たる `*`
@@ -71,8 +78,6 @@ type MethodEntry = {
 // case がこの数未満の switch は if / else if に展開する。
 // 分岐が少ないと jump table や二分探索の利点が無く、比較の連鎖の方が軽い。閾値はベンチで決める
 const SWITCH_THRESHOLD = 4;
-// 静的な経路がこの数以上なら、先に path.length で分ける(文字列の switch は線形比較になるため)
-const LENGTH_SWITCH_THRESHOLD = 16;
 
 type Branch = { key: t.Expression; body: t.Statement[] };
 
@@ -125,76 +130,6 @@ const mayMatch = (route: string, path: string) => {
   return expected.length === actual.length;
 };
 
-// 静的な経路の分岐のあとに、動的な経路 (dynamic) を調べる。
-// 当たった静的なパスに動的な経路が当たり得ないときは、ラベル付きブロックを抜けて飛ばす
-const emitLiterals = (
-  literals: [string, t.Statement[]][],
-  dynamicPaths: string[],
-  dynamic: t.Statement[],
-): t.Statement[] => {
-  if (literals.length === 0) {return dynamic;}
-  const label = "matched_static";
-  let usesLabel = false;
-  const toBranch = ([path, body]: [string, t.Statement[]]): t.Statement[] => {
-    const skip = dynamic.length > 0 && !dynamicPaths.some((route) => mayMatch(route, path));
-    usesLabel ||= skip;
-    return skip ? [...body, t.breakStatement(id(label))] : body;
-  };
-  const emitStatic = (group: [string, t.Statement[]][]): t.Statement[] => {
-    let shortestPathLength = Number.POSITIVE_INFINITY;
-    for (const [path] of group) {
-      shortestPathLength = Math.min(shortestPathLength, path.length);
-    }
-    let charIndex = 0;
-    let bestDistinctCodes = 0;
-    for (let index = 1; index < shortestPathLength; index++) {
-      const distinctCodes = new Set(group.map(([path]) => path.charCodeAt(index))).size;
-      if (distinctCodes > bestDistinctCodes) {
-        bestDistinctCodes = distinctCodes;
-        charIndex = index;
-      }
-    }
-
-    const byCharCode = new Map<number, [string, t.Statement[]][]>();
-    for (const literal of group) {
-      const code = literal[0].charCodeAt(charIndex);
-      const candidates = byCharCode.get(code);
-      if (candidates) {candidates.push(literal);} else {byCharCode.set(code, [literal]);}
-    }
-    return emitBranches(
-      () => call("path", "charCodeAt", num(charIndex)),
-      [...byCharCode].map(([code, candidates]) => {
-        let candidate: t.Statement | null = null;
-        for (let index = candidates.length - 1; index >= 0; index--) {
-          candidate = t.ifStatement(
-            eq(id("path"), str(candidates[index][0])),
-            t.blockStatement(toBranch(candidates[index])),
-            candidate,
-          );
-        }
-        return { key: num(code), body: [candidate!] };
-      }),
-    );
-  };
-  const byLength = new Map<number, [string, t.Statement[]][]>();
-  for (const literal of literals) {
-    const group = byLength.get(literal[0].length);
-    if (group) {group.push(literal);} else {byLength.set(literal[0].length, [literal]);}
-  }
-  const dispatch =
-    literals.length < LENGTH_SWITCH_THRESHOLD || byLength.size < SWITCH_THRESHOLD
-      ? emitStatic(literals)
-      : emitBranches(
-          pathLength,
-          [...byLength].map(([length, group]) => ({
-            key: num(length),
-            body: emitStatic(group),
-          })),
-        );
-  const statements = [...dispatch, ...dynamic];
-  return usesLabel ? [t.labeledStatement(id(label), t.blockStatement(statements))] : statements;
-};
-
 // result を登録順 (index 順) に並べる。要素は少なく、ほぼ整列済みなので挿入ソートにする。
 // 整列済みなら比較だけで終わり、何も確保しない
 const emitSort = (): t.Statement => {
@@ -222,104 +157,21 @@ const emitSort = (): t.Statement => {
   );
 };
 
-// ---- トライのセグメント分岐 ----
-// セグメントは params の値には使わないので、slice もハッシュも作らず、
-// 境界 (start/end) だけ求めて「長さ / charCodeAt」の整数 switch で候補を絞り、
-// 最後に startsWith で検証する。
+// ---- Trie AST ----
 
 const startOf = (d: number) => id(`start${d}`);
 const endOf = (d: number) => id(`end${d}`);
 
-// 深さ d のセグメントの境界だけ求める。
-// 直前の end が path.length なら end < start になるので、`end > start` で空でないセグメントの有無が分かる
-const boundsOf = (depth: number): t.Statement[] => [
-  declare("const", `start${depth}`, depth === 0 ? num(1) : plus1(endOf(depth - 1))),
+// 動的なパラメータを読む段階で、そのセグメントの境界を求める
+const boundsOfPrefix = (depth: number, prefixLength: number): t.Statement[] => [
+  declare("const", `start${depth}`, num(prefixLength + 1)),
   declare("let", `end${depth}`, call("path", "indexOf", str("/"), startOf(depth))),
   t.ifStatement(eq(endOf(depth), minus1()), assign(endOf(depth), pathLength())),
 ];
 
-type Candidate = { segment: string; body: t.Statement[] };
-type Feature = { kind: "length" } | { kind: "char"; index: number };
-
-const keyOf = (f: Feature, s: string) =>
-  f.kind === "length" ? s.length : s.charCodeAt(f.index);
-
-const groupBy = (cands: Candidate[], f: Feature) => {
-  const groups = new Map<number, Candidate[]>();
-  for (const c of cands) {
-    const key = keyOf(f, c.segment);
-    const group = groups.get(key);
-    if (group) {group.push(c);} else {groups.set(key, [c]);}
-  }
-  return groups;
-};
-
-// 最大グループが最小になる特徴を選ぶ(同点は二乗和が小さい方)
-const pickFeature = (cands: Candidate[]): Feature => {
-  const minLength = Math.min(...cands.map((c) => c.segment.length));
-  const features: Feature[] = [{ kind: "length" }];
-  // minLength 未満の位置だけ。短い候補にとっては範囲外(次のセグメント)を読むことになる
-  for (let i = 0; i < minLength; i++) {features.push({ kind: "char", index: i });}
-  let best!: Feature;
-  let bestMax = Infinity;
-  let bestSquares = Infinity;
-  for (const f of features) {
-    const sizes = [...groupBy(cands, f).values()].map((g) => g.length);
-    if (sizes.length === 1) {continue;} // 割れない特徴
-    const max = Math.max(...sizes);
-    const squares = sizes.reduce((n, s) => n + s * s, 0);
-    if (max < bestMax || (max === bestMax && squares < bestSquares)) {
-      best = f;
-      bestMax = max;
-      bestSquares = squares;
-    }
-  }
-  return best; // 互いに異なる 2 個以上なら、長さか文字位置のどれかで必ず割れる
-};
-
-const emitSegmentSwitch = (
-  depth: number,
-  cands: Candidate[],
-  lengthKnown = false,
-): t.Statement[] => {
-  if (cands.length < SWITCH_THRESHOLD) {
-    // 少数なら絞り込まず、長さ → startsWith を順に確かめる if / else if にする
-    let tail: t.Statement | null = null;
-    for (let i = cands.length - 1; i >= 0; i--) {
-      const { segment, body } = cands[i];
-      // 絞り込みは候補選びだけなので、最後に必ず全体を検証する
-      let test: t.Expression = call("path", "startsWith", str(segment), startOf(depth));
-      if (!lengthKnown) {
-        test = and(
-          eq(endOf(depth), t.binaryExpression("+", startOf(depth), num(segment.length))),
-          test,
-        );
-      }
-      tail = t.ifStatement(test, t.blockStatement(body), tail);
-    }
-    return [tail!];
-  }
-  const feature = pickFeature(cands);
-  const discriminant = () =>
-    feature.kind === "length"
-      ? t.binaryExpression("-", endOf(depth), startOf(depth))
-      : call(
-          "path",
-          "charCodeAt",
-          feature.index === 0
-            ? startOf(depth)
-            : t.binaryExpression("+", startOf(depth), num(feature.index)),
-        );
-  const branches = [...groupBy(cands, feature)].map(([key, group]) => ({
-    key: num(key),
-    body: emitSegmentSwitch(depth, group, lengthKnown || feature.kind === "length"),
-  }));
-  return emitBranches(discriminant, branches);
-};
-
 // ---- トライのノード ----
 
-// consumed = このノードまでに照合したセグメント数。次のセグメントは start/end{consumed}
+// consumed は、動的ルートの境界変数に一意な名前を付けるために使う
 const emitRoutes = (routes: Route[], consumed: number): t.Statement[] => {
   const statements: t.Statement[] = [];
   for (let i = 0; i < routes.length; ) {
@@ -350,11 +202,6 @@ const emitRoutes = (routes: Route[], consumed: number): t.Statement[] => {
       t.ifStatement(
         guard,
         t.blockStatement([
-          declare(
-            "const",
-            `value${consumed}`,
-            call("path", "slice", startOf(consumed), endOf(consumed)),
-          ),
           ...(bodies.length === 1 ? bodies[0].body : bodies),
         ]),
       ),
@@ -363,42 +210,193 @@ const emitRoutes = (routes: Route[], consumed: number): t.Statement[] => {
   return statements;
 };
 
-const emitNode = (node: RouteNode, consumed: number): t.Statement[] => {
-  const own = emitRoutes(node.routes, consumed);
-  const children =
-    node.children.size > 0
-      ? emitSegmentSwitch(
-          consumed,
-          [...node.children].map(([segment, child]) => ({
-            segment,
-            body: emitNode(child, consumed + 1),
-          })),
-        )
-      : [];
-  // ルート (consumed === 0) は、続きがあるかを調べる必要がない
-  const hasMore = () => notEq(endOf(consumed - 1), pathLength());
-  const usesBounds = node.routes.some((r) => r.plain);
-  if (usesBounds || (consumed === 0 && children.length > 0)) {
-    // このノードのラベルと子で、同じ境界を使い回す
-    const guarded =
-      consumed === 0 || children.length === 0
-        ? children
-        : [t.ifStatement(hasMore(), t.blockStatement(children))];
-    return [...boundsOf(consumed), ...own, ...guarded];
+const compressRouteNode = (node: RouteNode) => {
+  const compressedChildren: [string, RouteNode][] = [];
+  let changed = false;
+  for (const [label, child] of node.children) {
+    compressRouteNode(child);
+    let compressedLabel = label;
+    let compressedChild = child;
+    while (
+      compressedChild.routes.length === 0 &&
+      compressedChild.literals.size === 0 &&
+      compressedChild.children.size === 1
+    ) {
+      const next = compressedChild.children.entries().next().value;
+      if (!next) {break;}
+      const [nextLabel, nextChild] = next;
+      compressedLabel += `/${nextLabel}`;
+      compressedChild = nextChild;
+    }
+    changed ||= compressedLabel !== label;
+    compressedChildren.push([compressedLabel, compressedChild]);
   }
-  if (children.length === 0) {return own;}
+  if (changed) {
+    node.children = new Map(compressedChildren);
+  }
+};
+
+const hasDynamicRoute = (node: RouteNode): boolean =>
+  node.routes.length > 0 || [...node.children.values()].some(hasDynamicRoute);
+
+const isPrefixBoundary = (prefix: string): t.Expression =>
+  and(
+    call("path", "startsWith", str(prefix)),
+    t.logicalExpression(
+      "||",
+      eq(pathLength(), num(prefix.length)),
+      eq(call("path", "charCodeAt", num(prefix.length)), num(47)),
+    ),
+  );
+
+const hasLiteralRoute = (node: RouteNode): boolean =>
+  node.literals.size > 0 || [...node.children.values()].some(hasLiteralRoute);
+
+const emitStaticNode = (
+  node: RouteNode,
+  prefix: string,
+  dynamicPaths: string[],
+  hasDynamic: boolean,
+  usesLabel: { value: boolean },
+): t.Statement[] => {
+  const own: t.Statement[] = [];
+  for (const [path, body] of node.literals) {
+    const skip = hasDynamic && !dynamicPaths.some((route) => mayMatch(route, path));
+    usesLabel.value ||= skip;
+    own.push(
+      t.ifStatement(
+        eq(id("path"), str(path)),
+        t.blockStatement(skip ? [...body, t.breakStatement(id("matched_static"))] : body),
+      ),
+    );
+  }
+  const candidates = [...node.children]
+    .filter(([, child]) => hasLiteralRoute(child))
+    .map(([segment, child]) => ({ prefix: `${prefix}/${segment}`, child }));
+  if (candidates.length === 0) {return own;}
+
+  const shortestLength = Math.min(...candidates.map(({ prefix: path }) => path.length));
+  let charIndex = Math.min(prefix.length + 1, shortestLength - 1);
+  let bestDistinctCodes = 0;
+  for (let index = prefix.length + 1; index < shortestLength; index++) {
+    const distinctCodes = new Set(candidates.map(({ prefix: path }) => path.charCodeAt(index))).size;
+    if (distinctCodes > bestDistinctCodes) {
+      bestDistinctCodes = distinctCodes;
+      charIndex = index;
+    }
+  }
+  const byCharCode = new Map<number, typeof candidates>();
+  for (const candidate of candidates) {
+    const code = candidate.prefix.charCodeAt(charIndex);
+    const group = byCharCode.get(code);
+    if (group) {group.push(candidate);} else {byCharCode.set(code, [candidate]);}
+  }
+  const branches = [...byCharCode].map(([code, group]) => ({
+    key: num(code),
+    body: group.map(({ prefix: childPrefix, child }) =>
+      t.ifStatement(
+        isPrefixBoundary(childPrefix),
+        t.blockStatement(
+          emitStaticNode(child, childPrefix, dynamicPaths, hasDynamic, usesLabel),
+        ),
+      ),
+    ),
+  }));
+  return [...own, ...emitBranches(() => call("path", "charCodeAt", num(charIndex)), branches)];
+};
+
+const emitTrie = (
+  root: RouteNode,
+  dynamicPaths: string[],
+  dynamic: t.Statement[],
+): t.Statement[] => {
+  if (!hasLiteralRoute(root)) {return dynamic;}
+  const usesLabel = { value: false };
+  const literals = emitStaticNode(root, "", dynamicPaths, dynamic.length > 0, usesLabel);
+  const statements = [...literals, ...dynamic];
+  return usesLabel.value
+    ? [t.labeledStatement(id("matched_static"), t.blockStatement(statements))]
+    : statements;
+};
+
+const emitPrefixChildren = (
+  prefix: string,
+  consumed: number,
+  children: [string, RouteNode][],
+): t.Statement[] => {
+  const candidates = children
+    .filter(([, child]) => hasDynamicRoute(child))
+    .map(([label, child]) => ({
+      prefix: `${prefix}/${label}`,
+      consumed: consumed + label.split("/").length,
+      child,
+    }));
+  if (candidates.length === 0) {return [];}
+  if (candidates.length < SWITCH_THRESHOLD) {
+    return candidates.map(({ prefix: childPrefix, consumed: childDepth, child }) =>
+      t.ifStatement(
+        isPrefixBoundary(childPrefix),
+        t.blockStatement(emitNode(child, childPrefix, childDepth)),
+      ),
+    );
+  }
+
+  const shortestLength = Math.min(...candidates.map(({ prefix: p }) => p.length));
+  let charIndex = Math.min(prefix.length + 1, shortestLength - 1);
+  let bestDistinctCodes = 0;
+  for (let index = prefix.length + 1; index < shortestLength; index++) {
+    const distinctCodes = new Set(candidates.map(({ prefix: p }) => p.charCodeAt(index))).size;
+    if (distinctCodes > bestDistinctCodes) {
+      bestDistinctCodes = distinctCodes;
+      charIndex = index;
+    }
+  }
+  const byCharCode = new Map<number, typeof candidates>();
+  for (const candidate of candidates) {
+    const code = candidate.prefix.charCodeAt(charIndex);
+    const group = byCharCode.get(code);
+    if (group) {group.push(candidate);} else {byCharCode.set(code, [candidate]);}
+  }
+  return emitBranches(
+    () => call("path", "charCodeAt", num(charIndex)),
+    [...byCharCode].map(([code, group]) => ({
+      key: num(code),
+      body: group.map(({ prefix: childPrefix, consumed: childDepth, child }) =>
+        t.ifStatement(
+          isPrefixBoundary(childPrefix),
+          t.blockStatement(emitNode(child, childPrefix, childDepth)),
+        ),
+      ),
+    })),
+  );
+};
+
+function emitNode(node: RouteNode, prefix: string, consumed: number): t.Statement[] {
+  const own =
+    node.routes.length === 0
+      ? []
+      : [
+          t.ifStatement(
+            isPrefixBoundary(prefix),
+            t.blockStatement([
+              ...(node.routes.some((route) => route.plain)
+                ? boundsOfPrefix(consumed, prefix.length)
+                : []),
+              ...emitRoutes(node.routes, consumed),
+            ]),
+          ),
+        ];
   return [
     ...own,
-    t.ifStatement(hasMore(), t.blockStatement([...boundsOf(consumed), ...children])),
+    ...emitPrefixChildren(prefix, consumed, [...node.children]),
   ];
-};
+}
 
 /*
   生成される match() の構造:
 
-  1. 静的な経路: パス全体を比べる(数が多ければ先に長さで分ける)。同時に 2 つ以上は当たらない。
-  2. 動的な経路: 静的なセグメントで組んだトライ(メソッドごと)を辿る。
-     当たった静的なパスに動的な経路が当たり得ないと分かる場合は飛ばす。
+  1. 静的・動的な経路を同じ trie に格納し、単一子の静的ノードを圧縮する。
+  2. 静的な経路は trie の枝で判定し、動的 prefix に到達するまで境界計算をしない。
   3. メソッド: ALL の経路を先に、リクエストのメソッドの経路を後に積む。
   4. 整列: 1〜3 の積み順は登録順とは限らないので、最後に index で整列する(Hono はこの順に実行する)。
 */
@@ -410,7 +408,7 @@ export const compile = (routes: [string, string, unknown][]) => {
     if (!entry) {
       methods.set(
         method,
-        (entry = { literals: new Map(), dynamicPaths: [], star: [], root: createRouteNode() }),
+        (entry = { dynamicPaths: [], star: [], root: createRouteNode() }),
       );
     }
     return entry;
@@ -444,9 +442,17 @@ export const compile = (routes: [string, string, unknown][]) => {
     const hasStar = path.includes("*");
     const hasLabel = path.includes(":");
     if (!hasStar && !hasLabel) {
-      const literal = entry.literals.get(path);
+      let node = entry.root;
+      if (path !== "/") {
+        for (const segment of path.slice(1).split("/")) {
+          let child = node.children.get(segment);
+          if (!child) {node.children.set(segment, (child = createRouteNode()));}
+          node = child;
+        }
+      }
+      const literal = node.literals.get(path);
       if (literal) {literal.push(appendRoute(index));}
-      else {entry.literals.set(path, [appendRoute(index)]);}
+      else {node.literals.set(path, [appendRoute(index)]);}
       continue;
     }
 
@@ -561,8 +567,8 @@ export const compile = (routes: [string, string, unknown][]) => {
               assign(id("pos"), plus1(lastIndex()), "+="),
             );
           }
-        } else if (j === prefix.length) {
-          // 境界の判定と slice は emitRoutes 側で共有する
+        } else if (j === prefix.length && !hasStar) {
+          // 境界の判定は emitRoutes 側で共有し、slice は経路検証の後で行う
           plain = { lastOnly: isLast };
           atBoundary = true;
           if (j < parts.length - 1) {chain.push(declare("let", "pos", endOf(j)));}
@@ -594,6 +600,7 @@ export const compile = (routes: [string, string, unknown][]) => {
       if (!atBoundary) {chain.when(hasStar ? isBoundary() : isEnd());}
       // 全部マッチしてから params を作る
       chain.push(
+        ...(plain ? [declare("const", `value${prefix.length}`, call("path", "slice", startOf(prefix.length), endOf(prefix.length)))] : []),
         declare("const", "params", createObject()),
         ...[...params].map(([name, values]) =>
           assign(
@@ -629,9 +636,10 @@ export const compile = (routes: [string, string, unknown][]) => {
   const body: t.Statement[] = [declare("const", "result", t.arrayExpression([]))];
   const methodBranches: Branch[] = [];
   for (const [method, entry] of methods) {
+    compressRouteNode(entry.root);
     // 静的な経路 → 動的な経路 → `*` の順に積んで、最後に登録順へ整列する
     const statements: t.Statement[] = [
-      ...emitLiterals([...entry.literals], entry.dynamicPaths, emitNode(entry.root, 0)),
+      ...emitTrie(entry.root, entry.dynamicPaths, emitNode(entry.root, "", 0)),
       ...entry.star,
     ];
     if (method === METHOD_NAME_ALL) {
