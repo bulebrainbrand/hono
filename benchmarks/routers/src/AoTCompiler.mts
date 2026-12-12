@@ -97,7 +97,14 @@ const emitBranches = (
     t.switchStatement(
       discriminant(),
       branches.map(({ key, body }) =>
-        t.switchCase(key, [t.blockStatement([...body, t.breakStatement()])]),
+        t.switchCase(
+          key,
+          [
+            t.blockStatement(
+              body.at(-1)?.type === "BreakStatement" ? body : [...body, t.breakStatement()],
+            ),
+          ],
+        ),
       ),
     ),
   ];
@@ -128,10 +135,46 @@ const emitLiterals = (
   if (literals.length === 0) {return dynamic;}
   const label = "matched_static";
   let usesLabel = false;
-  const toBranch = ([path, body]: [string, t.Statement[]]): Branch => {
+  const toBranch = ([path, body]: [string, t.Statement[]]): t.Statement[] => {
     const skip = dynamic.length > 0 && !dynamicPaths.some((route) => mayMatch(route, path));
     usesLabel ||= skip;
-    return { key: str(path), body: skip ? [...body, t.breakStatement(id(label))] : body };
+    return skip ? [...body, t.breakStatement(id(label))] : body;
+  };
+  const emitStatic = (group: [string, t.Statement[]][]): t.Statement[] => {
+    let shortestPathLength = Number.POSITIVE_INFINITY;
+    for (const [path] of group) {
+      shortestPathLength = Math.min(shortestPathLength, path.length);
+    }
+    let charIndex = 0;
+    let bestDistinctCodes = 0;
+    for (let index = 1; index < shortestPathLength; index++) {
+      const distinctCodes = new Set(group.map(([path]) => path.charCodeAt(index))).size;
+      if (distinctCodes > bestDistinctCodes) {
+        bestDistinctCodes = distinctCodes;
+        charIndex = index;
+      }
+    }
+
+    const byCharCode = new Map<number, [string, t.Statement[]][]>();
+    for (const literal of group) {
+      const code = literal[0].charCodeAt(charIndex);
+      const candidates = byCharCode.get(code);
+      if (candidates) {candidates.push(literal);} else {byCharCode.set(code, [literal]);}
+    }
+    return emitBranches(
+      () => call("path", "charCodeAt", num(charIndex)),
+      [...byCharCode].map(([code, candidates]) => {
+        let candidate: t.Statement | null = null;
+        for (let index = candidates.length - 1; index >= 0; index--) {
+          candidate = t.ifStatement(
+            eq(id("path"), str(candidates[index][0])),
+            t.blockStatement(toBranch(candidates[index])),
+            candidate,
+          );
+        }
+        return { key: num(code), body: [candidate!] };
+      }),
+    );
   };
   const byLength = new Map<number, [string, t.Statement[]][]>();
   for (const literal of literals) {
@@ -140,12 +183,12 @@ const emitLiterals = (
   }
   const dispatch =
     literals.length < LENGTH_SWITCH_THRESHOLD || byLength.size < SWITCH_THRESHOLD
-      ? emitBranches(() => id("path"), literals.map(toBranch))
+      ? emitStatic(literals)
       : emitBranches(
           pathLength,
           [...byLength].map(([length, group]) => ({
             key: num(length),
-            body: emitBranches(() => id("path"), group.map(toBranch)),
+            body: emitStatic(group),
           })),
         );
   const statements = [...dispatch, ...dynamic];
