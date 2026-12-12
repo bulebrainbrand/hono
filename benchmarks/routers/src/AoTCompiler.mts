@@ -115,6 +115,12 @@ const emitBranches = (
   ];
 };
 
+const emitTrieBranches = (
+  discriminant: () => t.Expression,
+  branches: Branch[],
+): t.Statement[] =>
+  branches.length === 1 ? branches[0].body : emitBranches(discriminant, branches);
+
 // 動的な経路 route が、静的なパス path に当たる可能性があるか。
 // false を返すのは絶対に当たらないときだけ(判定しきれないものは true)
 const mayMatch = (route: string, path: string) => {
@@ -252,6 +258,21 @@ const isPrefixBoundary = (prefix: string): t.Expression =>
 const hasLiteralRoute = (node: RouteNode): boolean =>
   node.literals.size > 0 || [...node.children.values()].some(hasLiteralRoute);
 
+const emitStaticLiteral = (
+  path: string,
+  body: t.Statement[],
+  dynamicPaths: string[],
+  hasDynamic: boolean,
+  usesLabel: { value: boolean },
+): t.Statement => {
+  const skip = hasDynamic && !dynamicPaths.some((route) => mayMatch(route, path));
+  usesLabel.value ||= skip;
+  return t.ifStatement(
+    eq(id("path"), str(path)),
+    t.blockStatement(skip ? [...body, t.breakStatement(id("matched_static"))] : body),
+  );
+};
+
 const emitStaticNode = (
   node: RouteNode,
   prefix: string,
@@ -259,17 +280,9 @@ const emitStaticNode = (
   hasDynamic: boolean,
   usesLabel: { value: boolean },
 ): t.Statement[] => {
-  const own: t.Statement[] = [];
-  for (const [path, body] of node.literals) {
-    const skip = hasDynamic && !dynamicPaths.some((route) => mayMatch(route, path));
-    usesLabel.value ||= skip;
-    own.push(
-      t.ifStatement(
-        eq(id("path"), str(path)),
-        t.blockStatement(skip ? [...body, t.breakStatement(id("matched_static"))] : body),
-      ),
-    );
-  }
+  const own = [...node.literals].map(([path, body]) =>
+    emitStaticLiteral(path, body, dynamicPaths, hasDynamic, usesLabel),
+  );
   const candidates = [...node.children]
     .filter(([, child]) => hasLiteralRoute(child))
     .map(([segment, child]) => ({ prefix: `${prefix}/${segment}`, child }));
@@ -293,16 +306,27 @@ const emitStaticNode = (
   }
   const branches = [...byCharCode].map(([code, group]) => ({
     key: num(code),
-    body: group.map(({ prefix: childPrefix, child }) =>
-      t.ifStatement(
+    body: group.map(({ prefix: childPrefix, child }) => {
+      const literalBody = child.literals.get(childPrefix);
+      if (literalBody !== undefined && child.children.size === 0) {
+        return emitStaticLiteral(
+          childPrefix,
+          literalBody,
+          dynamicPaths,
+          hasDynamic,
+          usesLabel,
+        );
+      }
+      return t.ifStatement(
         isPrefixBoundary(childPrefix),
-        t.blockStatement(
-          emitStaticNode(child, childPrefix, dynamicPaths, hasDynamic, usesLabel),
-        ),
-      ),
-    ),
+        t.blockStatement(emitStaticNode(child, childPrefix, dynamicPaths, hasDynamic, usesLabel)),
+      );
+    }),
   }));
-  return [...own, ...emitBranches(() => call("path", "charCodeAt", num(charIndex)), branches)];
+  return [
+    ...own,
+    ...emitTrieBranches(() => call("path", "charCodeAt", num(charIndex)), branches),
+  ];
 };
 
 const emitTrie = (
@@ -336,7 +360,7 @@ const emitPrefixChildren = (
     return candidates.map(({ prefix: childPrefix, consumed: childDepth, child }) =>
       t.ifStatement(
         isPrefixBoundary(childPrefix),
-        t.blockStatement(emitNode(child, childPrefix, childDepth)),
+        t.blockStatement(emitNode(child, childPrefix, childDepth, true)),
       ),
     );
   }
@@ -357,35 +381,46 @@ const emitPrefixChildren = (
     const group = byCharCode.get(code);
     if (group) {group.push(candidate);} else {byCharCode.set(code, [candidate]);}
   }
-  return emitBranches(
+  return emitTrieBranches(
     () => call("path", "charCodeAt", num(charIndex)),
     [...byCharCode].map(([code, group]) => ({
       key: num(code),
       body: group.map(({ prefix: childPrefix, consumed: childDepth, child }) =>
         t.ifStatement(
           isPrefixBoundary(childPrefix),
-          t.blockStatement(emitNode(child, childPrefix, childDepth)),
+          t.blockStatement(emitNode(child, childPrefix, childDepth, true)),
         ),
       ),
     })),
   );
 };
 
-function emitNode(node: RouteNode, prefix: string, consumed: number): t.Statement[] {
-  const own =
+function emitNode(
+  node: RouteNode,
+  prefix: string,
+  consumed: number,
+  prefixChecked = false,
+): t.Statement[] {
+  const routeStatements =
     node.routes.length === 0
       ? []
       : [
-          t.ifStatement(
-            isPrefixBoundary(prefix),
-            t.blockStatement([
-              ...(node.routes.some((route) => route.plain)
-                ? boundsOfPrefix(consumed, prefix.length)
-                : []),
-              ...emitRoutes(node.routes, consumed),
-            ]),
-          ),
+          ...(node.routes.some((route) => route.plain)
+            ? boundsOfPrefix(consumed, prefix.length)
+            : []),
+          ...emitRoutes(node.routes, consumed),
         ];
+  const own =
+    node.routes.length === 0
+      ? []
+      : prefixChecked
+        ? routeStatements
+        : [
+            t.ifStatement(
+              isPrefixBoundary(prefix),
+              t.blockStatement(routeStatements),
+            ),
+          ];
   return [
     ...own,
     ...emitPrefixChildren(prefix, consumed, [...node.children]),
